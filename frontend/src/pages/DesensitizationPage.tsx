@@ -1,0 +1,439 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
+  Plus,
+  ShieldCheck,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type { DesensitizationPreview, DetectedEntity } from '../types';
+
+interface DesensitizationPageProps {
+  taskId: string;
+  onBack: () => void;
+  onAuditCompleted: (taskId: string) => void;
+}
+
+const ENTITY_BADGE_COLOR: Record<string, string> = {
+  ORG: 'bg-blue-100 text-blue-800 border-blue-200',
+  PERSON: 'bg-purple-100 text-purple-800 border-purple-200',
+  ACCOUNT: 'bg-rose-100 text-rose-800 border-rose-200',
+  ID_CARD: 'bg-rose-100 text-rose-800 border-rose-200',
+  CONTACT: 'bg-amber-100 text-amber-800 border-amber-200',
+  ADDRESS: 'bg-teal-100 text-teal-800 border-teal-200',
+  AMOUNT: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+  CUSTOM: 'bg-indigo-100 text-indigo-800 border-indigo-200',
+};
+
+function renderHighlightedDesensitizedText(text: string, entities: DetectedEntity[]) {
+  const activePlaceholders = entities
+    .filter((e) => e.enabled)
+    .sort((a, b) => b.placeholder.length - a.placeholder.length);
+  if (activePlaceholders.length === 0) return text;
+
+  const escaped = activePlaceholders.map((e) =>
+    e.placeholder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  );
+  const regex = new RegExp(`(${escaped.join('|')})`, 'g');
+  const phMap = new Map(activePlaceholders.map((e) => [e.placeholder, e]));
+
+  const parts = text.split(regex);
+  return parts.map((part, idx) => {
+    const ent = phMap.get(part);
+    if (!ent) return <span key={idx}>{part}</span>;
+    const cls = ENTITY_BADGE_COLOR[ent.entity_type] || ENTITY_BADGE_COLOR.CUSTOM;
+    return (
+      <span
+        key={idx}
+        title={`原文：${ent.original}（类型：${ent.category_label}）`}
+        className={`inline-block px-1.5 py-0.2 mx-0.5 rounded border text-xs font-mono font-medium ${cls}`}
+      >
+        {part}
+      </span>
+    );
+  });
+}
+
+export function DesensitizationPage({
+  taskId,
+  onBack,
+  onAuditCompleted,
+}: DesensitizationPageProps) {
+  const [data, setData] = useState<DesensitizationPreview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [updating, setUpdating] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+  const [newTerm, setNewTerm] = useState('');
+  const [saveToGlobal, setSaveToGlobal] = useState(true);
+  const [auditing, setAuditing] = useState(false);
+  const [progress, setProgress] = useState({ pct: 0, message: '' });
+  const [error, setError] = useState('');
+
+  const loadPreview = async () => {
+    try {
+      const res = await api.getDesensitization(taskId);
+      setData(res);
+      if (res.task.status === 'AUDITING') {
+        setAuditing(true);
+      } else if (res.task.status === 'COMPLETED') {
+        onAuditCompleted(taskId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载脱敏预览失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadPreview();
+  }, [taskId]);
+
+  // Poll audit progress when auditing is running
+  useEffect(() => {
+    if (!auditing) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const st = await api.getTaskStatus(taskId);
+        if (!active) return;
+        setProgress({ pct: st.progress_pct, message: st.progress_message });
+        if (st.status === 'COMPLETED') {
+          onAuditCompleted(taskId);
+        } else if (st.status === 'FAILED') {
+          setAuditing(false);
+          setError(st.error_message || '审查任务执行失败');
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    };
+    poll();
+    const timer = setInterval(poll, 1000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [auditing, taskId, onAuditCompleted]);
+
+  const groupedEntities = useMemo(() => {
+    const groups: Record<string, DetectedEntity[]> = {};
+    for (const ent of data?.entities || []) {
+      const key = ent.category_label || '其他';
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(ent);
+    }
+    return groups;
+  }, [data]);
+
+  const handleToggleEntity = async (entityId: string) => {
+    if (!data) return;
+    setUpdating(true);
+    try {
+      const next = data.entities.map((e) =>
+        e.id === entityId ? { ...e, enabled: !e.enabled } : e
+      );
+      const updated = await api.updateDesensitization(taskId, { entities: next });
+      setData(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新失败');
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  const handleAddManualTerm = async () => {
+    if (!newTerm.trim()) return;
+    setUpdating(true);
+    try {
+      const updated = await api.updateDesensitization(taskId, {
+        entities: data?.entities || [],
+        add_term: newTerm.trim(),
+        add_entity_type: 'CUSTOM',
+        add_to_global_dict: saveToGlobal,
+      });
+      setData(updated);
+      setNewTerm('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '补充敏感词失败');
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  const handleConfirmAndAudit = async () => {
+    setError('');
+    setAuditing(true);
+    setProgress({ pct: 8, message: '脱敏已人工确认放行，正在启动 Checklist + RAG 双引擎...' });
+    try {
+      await api.confirmAndAudit(taskId);
+    } catch (err) {
+      setAuditing(false);
+      setError(err instanceof Error ? err.message : '启动审查失败');
+    }
+  };
+
+  const handleDocumentMouseUp = () => {
+    const sel = window.getSelection()?.toString().trim();
+    if (sel && sel.length >= 2 && sel.length <= 40 && !sel.startsWith('[')) {
+      setNewTerm(sel);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="h-full flex items-center justify-center text-slate-500 gap-2">
+        <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+        <span>正在加载本地脱敏网关...</span>
+      </div>
+    );
+  }
+
+  if (auditing) {
+    return (
+      <div className="max-w-2xl mx-auto mt-16 bg-white rounded-2xl border border-slate-200 p-8 shadow-sm text-center space-y-5">
+        <div className="w-14 h-14 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center mx-auto text-blue-600">
+          <Loader2 className="w-7 h-7 animate-spin" />
+        </div>
+        <div>
+          <h2 className="text-lg font-bold text-slate-900">正在执行双引擎合规审查与二次复核</h2>
+          <p className="text-sm text-slate-500 mt-1">{progress.message || '准备中...'}</p>
+        </div>
+        <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-blue-600 transition-all duration-500"
+            style={{ width: `${Math.max(10, progress.pct)}%` }}
+          />
+        </div>
+        <div className="grid grid-cols-3 gap-3 text-xs text-left pt-2">
+          <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <div className="font-semibold text-slate-800">1. Checklist 逐条扫描</div>
+            <div className="text-slate-500 mt-0.5">核对阈值规则与必备条款，防止缺失漏检</div>
+          </div>
+          <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <div className="font-semibold text-slate-800">2. RAG 原文兜底扫描</div>
+            <div className="text-slate-500 mt-0.5">对照制度库识别非标商业陷阱条款</div>
+          </div>
+          <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <div className="font-semibold text-slate-800">3. 防幻觉锚定 & Verifier</div>
+            <div className="text-slate-500 mt-0.5">校验原文存在性并计算多维置信度</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const activeCount = (data?.entities || []).filter((e) => e.enabled).length;
+
+  return (
+    <div className="h-full flex flex-col">
+      {/* Top Step Bar */}
+      <div className="bg-white border-b border-slate-200 px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <button
+            onClick={onBack}
+            className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-slate-800"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div>
+            <div className="text-sm font-bold text-slate-900">{data?.task.file_name}</div>
+            <div className="text-xs text-slate-500 flex items-center gap-2 mt-0.5">
+              <span className="text-emerald-600 font-medium">1. 本地解析 ✓</span>
+              <span>→</span>
+              <span className="text-blue-600 font-semibold">2. 本地脱敏确认（当前）</span>
+              <span>→</span>
+              <span>3. 双引擎 AI 审查</span>
+              <span>→</span>
+              <span>4. 审阅与报告导出</span>
+            </div>
+          </div>
+        </div>
+
+        <button
+          onClick={handleConfirmAndAudit}
+          disabled={updating}
+          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm transition-colors"
+        >
+          <ShieldCheck className="w-4 h-4" />
+          确认无敏感泄露，开始 AI 合规审查
+        </button>
+      </div>
+
+      {/* Offline Security Banner */}
+      <div className="bg-emerald-50 border-b border-emerald-200 px-6 py-2 text-xs text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Lock className="w-3.5 h-3.5 text-emerald-700" />
+          <span>
+            <strong>本地离线脱敏已完成</strong> · 已识别 {data?.entities.length || 0} 项实体（当前启用脱敏 {activeCount} 项），映射表已使用 AES 加密留存本地。点击放行前，<strong>0 字节数据离开公司内网</strong>。
+          </span>
+        </div>
+        <button
+          onClick={() => setShowRaw((v) => !v)}
+          className="inline-flex items-center gap-1 text-emerald-800 hover:text-emerald-950 font-medium underline"
+        >
+          {showRaw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+          {showRaw ? '切回脱敏预览视图' : '对照查看原始未脱敏文本'}
+        </button>
+      </div>
+
+      {data?.task.has_tracked_changes && (
+        <div className="bg-amber-50 border-b border-amber-200 px-6 py-2 text-xs text-amber-800 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-600" />
+          <span>检测到该 Word 文档残留未接受的“修订痕迹（Tracked Changes）”，建议确认最终文本版本。</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="mx-6 mt-3 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+          {error}
+        </div>
+      )}
+
+      {/* Two-Column Desensitization Workbench */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+        {/* Left: Desensitized Document Preview */}
+        <div
+          onMouseUp={handleDocumentMouseUp}
+          className="lg:col-span-8 overflow-y-auto p-6 bg-slate-50 border-r border-slate-200"
+        >
+          <div className="max-w-3xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-8 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 text-xs text-slate-500">
+              <span>{showRaw ? '原始文档内容（仅内网可见）' : '待出境脱敏预览（鼠标划选漏网词可快速补充脱敏）'}</span>
+              <span>违约金比例、账期、质保期等判定阈值已自动保留</span>
+            </div>
+
+            {(data?.blocks || []).map((b) => (
+              <div key={b.id} className="leading-relaxed">
+                {b.block_type === 'heading' ? (
+                  <h3 className="text-base font-bold text-slate-900 pt-2">
+                    {showRaw
+                      ? b.raw_text
+                      : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
+                  </h3>
+                ) : b.block_type === 'table' ? (
+                  <pre className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono whitespace-pre-wrap text-slate-700 overflow-x-auto">
+                    {showRaw
+                      ? b.raw_text
+                      : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
+                  </pre>
+                ) : (
+                  <p className="text-sm text-slate-700 whitespace-pre-wrap">
+                    {showRaw
+                      ? b.raw_text
+                      : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Right: Entity Controls & Manual Addition */}
+        <div className="lg:col-span-4 overflow-y-auto p-5 bg-white space-y-5">
+          {/* Manual Add Missed Sensitive Word */}
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+            <div className="text-xs font-semibold text-slate-800">补充漏网敏感词（支持左侧划选填入）</div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newTerm}
+                onChange={(e) => setNewTerm(e.target.value)}
+                placeholder="输入或在左侧划选敏感词..."
+                className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <button
+                onClick={handleAddManualTerm}
+                disabled={updating || !newTerm.trim()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-medium"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                脱敏
+              </button>
+            </div>
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={saveToGlobal}
+                onChange={(e) => setSaveToGlobal(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600"
+              />
+              同时沉淀到公司全局敏感词库（后续审查自动识别）
+            </label>
+          </div>
+
+          {/* Grouped Entity List */}
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                已识别敏感实体分组
+              </h3>
+              {updating && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />}
+            </div>
+
+            {Object.entries(groupedEntities).map(([category, items]) => (
+              <div key={category} className="space-y-2">
+                <div className="text-xs font-semibold text-slate-600 flex items-center justify-between">
+                  <span>{category}</span>
+                  <span className="text-[11px] text-slate-400">{items.length} 项</span>
+                </div>
+                <div className="space-y-1.5">
+                  {items.map((ent) => {
+                    const badgeCls = ENTITY_BADGE_COLOR[ent.entity_type] || ENTITY_BADGE_COLOR.CUSTOM;
+                    return (
+                      <div
+                        key={ent.id}
+                        className={`p-2.5 rounded-lg border transition-colors ${
+                          ent.enabled
+                            ? 'bg-white border-slate-200'
+                            : 'bg-slate-50 border-slate-200/70 opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-slate-900 break-all">
+                              {ent.original}
+                            </div>
+                            <div className="flex items-center gap-1.5 mt-1">
+                              <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${badgeCls}`}>
+                                {ent.placeholder}
+                              </span>
+                              <span className="text-[10px] text-slate-400">命中 {ent.count} 处</span>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => handleToggleEntity(ent.id)}
+                            disabled={updating}
+                            className={`shrink-0 px-2 py-1 rounded text-[11px] font-medium border ${
+                              ent.enabled
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-blue-50 hover:text-blue-700'
+                            }`}
+                          >
+                            {ent.enabled ? '已脱敏' : '已取消'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500 flex items-start gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <span>
+              生成报告与导出 Word 批注时，系统会在公司本地自动将上述占位符还原为真实主体名称，不牺牲审阅可读性。
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

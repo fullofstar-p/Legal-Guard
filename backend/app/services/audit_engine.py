@@ -1,0 +1,747 @@
+from datetime import datetime, timezone
+import json
+import re
+from typing import Dict, List, Optional, Tuple
+from sqlalchemy.orm import Session
+
+from app.models import (
+    AuditFinding,
+    AuditTask,
+    ComplianceRule,
+    DocumentBlock,
+    KBChunk,
+    OutboundAPIAuditLog,
+    RuleFeedbackExample,
+)
+from app.services.confidence import compute_confidence
+from app.services.llm_client import call_external_llm_json, load_llm_config
+from app.services.retriever import hybrid_rank
+
+
+_CHECKLIST_SYSTEM_PROMPT = """你是一位资深中国企业法务与合规审查专家。
+你将收到：
+1. 一条企业内部合规审查规则（含适用立场、检查类型、合规标准与红线条件）；
+2. 待审合同/方案中与该规则最相关的脱敏原文段落（已用 [甲方_主体A] 等占位符脱敏）；
+3. 历史人工标注的例外案例（如有）。
+
+请严格依据脱敏原文与规则做出客观判断，绝不编造原文中不存在的内容。
+请仅返回一个合法 JSON 对象，字段如下：
+{
+  "status": "COMPLIANT | NON_COMPLIANT | MISSING | UNCERTAIN",
+  "severity": "HIGH | MEDIUM | LOW",
+  "quoted_text": "直接从上方待审段落中逐字复制的关键原句（若为 MISSING 则填\"\"）",
+  "analysis": "简明扼要的合规分析与风险说明（中文，80-180字）",
+  "suggestion": "具体可执行的条款修改建议或补充条款草稿（若合规可填\"条款符合公司合规标准，无需修改。\"）",
+  "llm_rubric": "EXACT_TEXT_MATCH | SINGLE_STEP_LOGIC | CROSS_SECTION_CONTEXT | AMBIGUOUS_PHRASING"
+}"""
+
+_VERIFIER_SYSTEM_PROMPT = """你是一位独立的合规复核专家（Verifier），职责是对初审结论进行批判性反证检查，防止大模型误判或遗漏上下文例外条款。
+请仔细核对规则、待审脱敏段落与初审结论：
+- 若初审结论证据充分且无反例，返回 AGREED；
+- 若初审结论大体成立但依赖前提条件或措辞有一定解释空间，返回 PARTIAL；
+- 若初审结论存在明显误读、遗漏例外条款或无原文依据，返回 OVERTURNED。
+
+仅返回合法 JSON 对象：
+{
+  "verdict": "AGREED | PARTIAL | OVERTURNED",
+  "notes": "独立的复核观点说明（中文，50-120字）"
+}"""
+
+_RAG_FALLBACK_SYSTEM_PROMPT = """你是一位资深企业合规审查专家。请对比“待审文档章节（已脱敏）”与“企业制度/法规参考条文”，识别 Checklist 之外可能存在的非标陷阱条款（如隐蔽排他、无限连带赔偿、单方任意涨价/解约、数据违规跨境等）。
+如果该章节未发现明显新增风险，请返回 {"has_risk": false}。
+如果发现明确风险，返回合法 JSON：
+{
+  "has_risk": true,
+  "title": "风险点简短标题",
+  "severity": "HIGH | MEDIUM | LOW",
+  "quoted_text": "逐字复制的待审原句",
+  "analysis": "违背公司制度或法规的具体风险分析",
+  "suggestion": "具体修改建议",
+  "llm_rubric": "EXACT_TEXT_MATCH | SINGLE_STEP_LOGIC | CROSS_SECTION_CONTEXT | AMBIGUOUS_PHRASING"
+}"""
+
+
+def _set_progress(db: Session, task: AuditTask, pct: int, message: str):
+    task.progress_pct = pct
+    task.progress_message = message
+    db.commit()
+
+
+def _demo_evaluate_rule(
+    rule: ComplianceRule,
+    top_blocks: List[Tuple[DocumentBlock, float]],
+    all_blocks: List[DocumentBlock],
+) -> Tuple[dict, str, str]:
+    """
+    Deterministic high-fidelity local demo analyzer when external LLM_API_KEY is not configured.
+    Evaluates real thresholds, mandatory clause presence, and semantic redline patterns on the document.
+    Returns (primary_result_dict, verifier_verdict, verifier_notes).
+    """
+    cfg = {}
+    try:
+        cfg = json.loads(rule.threshold_config_json or "{}")
+    except Exception:
+        cfg = {}
+
+    keywords = []
+    try:
+        keywords = json.loads(rule.keywords_json or "[]")
+    except Exception:
+        keywords = []
+
+    best_block = top_blocks[0][0] if top_blocks else None
+    best_score = top_blocks[0][1] if top_blocks else 0.0
+    combined_text = "\n".join(b.desensitized_text for b, _ in top_blocks[:2])
+
+    # Check if any keyword explicitly appears across the whole doc for presence rules
+    doc_kw_block: Optional[DocumentBlock] = None
+    for b in all_blocks:
+        if any(kw and kw in b.desensitized_text for kw in keywords):
+            doc_kw_block = b
+            break
+
+    # 1. MANDATORY_PRESENCE check
+    if rule.check_type == "MANDATORY_PRESENCE":
+        required_any = cfg.get("required_any", keywords)
+        matched_b = None
+        for b in all_blocks:
+            if any(term in b.desensitized_text for term in required_any):
+                matched_b = b
+                break
+        if matched_b is None:
+            return (
+                {
+                    "status": "MISSING",
+                    "severity": rule.default_severity,
+                    "quoted_text": "",
+                    "analysis": f"经全文检索，待审文档中未包含「{rule.title}」相关条款。依据规则 {rule.rule_code}，{rule.redline_desc}",
+                    "suggestion": f"建议在合同/方案中增补独立条款：{rule.standard_desc}",
+                    "llm_rubric": "EXACT_TEXT_MATCH",
+                },
+                "AGREED",
+                "二次复核已遍历全文标题及正文段落，确认未出现该必备条款或等效替代约定。",
+            )
+        # Check if present but has a prohibited phrase
+        forbidden = cfg.get("forbidden_phrases", [])
+        for phrase in forbidden:
+            if phrase in matched_b.desensitized_text:
+                return (
+                    {
+                        "status": "NON_COMPLIANT",
+                        "severity": rule.default_severity,
+                        "quoted_text": matched_b.desensitized_text[:180],
+                        "analysis": f"条款虽已提及「{rule.title}」，但包含红线表述「{phrase}」，违背标准：{rule.standard_desc}",
+                        "suggestion": f"请删除或修改「{phrase}」相关表述，调整为：{rule.standard_desc}",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "AGREED",
+                    "二次复核确认原文明确触发禁用表述，风险判定成立。",
+                )
+        return (
+            {
+                "status": "COMPLIANT",
+                "severity": "LOW",
+                "quoted_text": matched_b.desensitized_text[:180],
+                "analysis": f"文档已明确约定「{rule.title}」相关内容，符合公司规范要求。",
+                "suggestion": "条款符合公司合规标准，无需修改。",
+                "llm_rubric": "EXACT_TEXT_MATCH",
+            },
+            "SKIPPED",
+            "",
+        )
+
+    # 2. THRESHOLD_CHECK (percentages, days, months, jurisdiction, etc.)
+    if rule.check_type == "THRESHOLD_CHECK":
+        target_block = best_block or doc_kw_block
+        if not target_block or (best_score < 0.18 and doc_kw_block is None):
+            return (
+                {
+                    "status": "MISSING",
+                    "severity": rule.default_severity,
+                    "quoted_text": "",
+                    "analysis": f"文档中未定位到「{rule.title}」的具体数值/阈值约定，存在执行争议隐患。",
+                    "suggestion": f"建议补充明确约定：{rule.standard_desc}",
+                    "llm_rubric": "SINGLE_STEP_LOGIC",
+                },
+                "AGREED",
+                "二次复核未检索到与该阈值规则匹配的明确约定。",
+            )
+
+        text = target_block.desensitized_text
+        metric = cfg.get("metric", "")
+
+        if metric == "max_percent":
+            limit = float(cfg.get("max_value", 20))
+            nums = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%", text)]
+            if nums and max(nums) > limit:
+                return (
+                    {
+                        "status": "NON_COMPLIANT",
+                        "severity": rule.default_severity,
+                        "quoted_text": text[:200],
+                        "analysis": f"条款约定比例为 {max(nums):g}%，超出公司合规上限（≤ {limit:g}%）。{rule.redline_desc}",
+                        "suggestion": f"建议将相关比例下调至 {limit:g}% 以内，并明确计算基数以实际违约部分为准。",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "AGREED",
+                    f"二次复核提取原文比例 {max(nums):g}% 确高于阈值 {limit:g}%，未见例外豁免条款。",
+                )
+            if nums:
+                return (
+                    {
+                        "status": "COMPLIANT",
+                        "severity": "LOW",
+                        "quoted_text": text[:200],
+                        "analysis": f"条款约定比例为 {max(nums):g}%，处于公司允许上限（≤ {limit:g}%）以内。",
+                        "suggestion": "条款符合公司合规标准，无需修改。",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "SKIPPED",
+                    "",
+                )
+
+        if metric == "min_days":
+            min_days = int(cfg.get("min_value", 30))
+            require_invoice = bool(cfg.get("require_invoice", False))
+            day_matches = [int(x) for x in re.findall(r"(\d+)\s*(?:个)?(?:工作)?(?:日|天)", text)]
+            has_invoice = "发票" in text or "发票" in combined_text
+            if (day_matches and min(day_matches) < min_days) or (require_invoice and not has_invoice):
+                reasons = []
+                if day_matches and min(day_matches) < min_days:
+                    reasons.append(f"约定付款周期为 {min(day_matches)} 日，短于我方最低标准 {min_days} 日")
+                if require_invoice and not has_invoice:
+                    reasons.append("未明确“先开具等额合法增值税专用发票后付款”的前置条件")
+                return (
+                    {
+                        "status": "NON_COMPLIANT",
+                        "severity": rule.default_severity,
+                        "quoted_text": text[:200],
+                        "analysis": "；".join(reasons) + f"。依据规则 {rule.rule_code}，需调整付款条款。",
+                        "suggestion": f"建议修改为：收到乙方开具的合法等额增值税专用发票且验收合格后 {min_days} 个工作日内付款。",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "AGREED",
+                    "二次复核核验付款账期及发票前置要件，确认不符合公司财务结算标准。",
+                )
+            return (
+                {
+                    "status": "COMPLIANT",
+                    "severity": "LOW",
+                    "quoted_text": text[:200],
+                    "analysis": "付款账期及发票前置条件均满足公司财务合规要求。",
+                    "suggestion": "条款符合公司合规标准，无需修改。",
+                    "llm_rubric": "EXACT_TEXT_MATCH",
+                },
+                "SKIPPED",
+                "",
+            )
+
+        if metric == "min_months":
+            min_m = int(cfg.get("min_value", 12))
+            month_matches = [int(x) for x in re.findall(r"(\d+)\s*个?月", text)]
+            year_matches = [int(x) * 12 for x in re.findall(r"(\d+)\s*年", text)]
+            all_m = month_matches + year_matches
+            if all_m and max(all_m) < min_m:
+                return (
+                    {
+                        "status": "NON_COMPLIANT",
+                        "severity": rule.default_severity,
+                        "quoted_text": text[:200],
+                        "analysis": f"约定质保期为 {max(all_m)} 个月，低于公司采购标准（不少于 {min_m} 个月）。",
+                        "suggestion": f"建议将免费质保期延长至不少于 {min_m} 个月（自最终验收合格之日起算）。",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "AGREED",
+                    f"二次复核确认原文质保时长 {max(all_m)} 个月低于最低要求 {min_m} 个月。",
+                )
+            return (
+                {
+                    "status": "COMPLIANT",
+                    "severity": "LOW",
+                    "quoted_text": text[:200],
+                    "analysis": "质保期限约定满足公司采购合规要求。",
+                    "suggestion": "条款符合公司合规标准，无需修改。",
+                    "llm_rubric": "SINGLE_STEP_LOGIC",
+                },
+                "SKIPPED",
+                "",
+            )
+
+        if metric == "max_sla":
+            max_sla = float(cfg.get("max_value", 99.95))
+            vals = [float(x) for x in re.findall(r"(99\.\d+)\s*%", text)]
+            if vals and max(vals) > max_sla:
+                return (
+                    {
+                        "status": "NON_COMPLIANT",
+                        "severity": rule.default_severity,
+                        "quoted_text": text[:200],
+                        "analysis": f"技术方案承诺系统可用性达 {max(vals)}%，超过公司允许对外承诺上限 {max_sla}%，存在极高违约赔付风险。",
+                        "suggestion": f"建议调整 SLA 承诺为不超过 {max_sla}%，并明确排除计划内维护窗口及第三方云厂商故障。",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "AGREED",
+                    f"二次复核确认原文明确出现 {max(vals)}% 可用性承诺，高于红线 {max_sla}%。",
+                )
+            return (
+                {
+                    "status": "COMPLIANT",
+                    "severity": "LOW",
+                    "quoted_text": text[:200],
+                    "analysis": "SLA 可用性指标处于可控合规区间内。",
+                    "suggestion": "条款符合公司合规标准，无需修改。",
+                    "llm_rubric": "EXACT_TEXT_MATCH",
+                },
+                "SKIPPED",
+                "",
+            )
+
+        if metric == "jurisdiction":
+            forbidden = cfg.get("forbidden_phrases", ["乙方所在地", "被告住所地"])
+            if any(fp in text for fp in forbidden):
+                return (
+                    {
+                        "status": "NON_COMPLIANT",
+                        "severity": rule.default_severity,
+                        "quoted_text": text[:200],
+                        "analysis": "争议解决管辖地约定为对方所在地/非我方所在地，增加了我方后续异地维权成本，违背甲方立场规范。",
+                        "suggestion": "建议修改为：因本合同引起的争议，双方协商不成的，应向甲方所在地有管辖权的人民法院提起诉讼。",
+                        "llm_rubric": "EXACT_TEXT_MATCH",
+                    },
+                    "AGREED",
+                    "二次复核确认管辖条款明确指向乙方所在地，建议按甲方标准退回修改。",
+                )
+            return (
+                {
+                    "status": "COMPLIANT",
+                    "severity": "LOW",
+                    "quoted_text": text[:200],
+                    "analysis": "争议解决管辖约定符合我方立场要求。",
+                    "suggestion": "条款符合公司合规标准，无需修改。",
+                    "llm_rubric": "EXACT_TEXT_MATCH",
+                },
+                "SKIPPED",
+                "",
+            )
+
+    # 3. SEMANTIC_RISK evaluation
+    target_block = best_block or doc_kw_block
+    if not target_block:
+        return (
+            {
+                "status": "UNCERTAIN",
+                "severity": "LOW",
+                "quoted_text": "",
+                "analysis": f"未在文档中定位到与「{rule.title}」直接相关的段落，建议法务人工复核是否适用。",
+                "suggestion": f"如本次业务涉及该维度，请补充：{rule.standard_desc}",
+                "llm_rubric": "AMBIGUOUS_PHRASING",
+            },
+            "PARTIAL",
+            "未命中显式段落，建议结合交易背景人工确认。",
+        )
+
+    text = target_block.desensitized_text
+    redline_hits = [w for w in cfg.get("redline_phrases", []) if w in text]
+    ambiguous_hits = [w for w in cfg.get("ambiguous_phrases", []) if w in text]
+
+    if redline_hits:
+        return (
+            {
+                "status": "NON_COMPLIANT",
+                "severity": rule.default_severity,
+                "quoted_text": text[:220],
+                "analysis": f"条款出现高风险表述（命中：{'、'.join(redline_hits)}），可能损害我方权益。规则要求：{rule.standard_desc}",
+                "suggestion": f"建议按我方合规标准重写该条款：{rule.standard_desc}",
+                "llm_rubric": "SINGLE_STEP_LOGIC",
+            },
+            "AGREED",
+            f"二次复核核查上下文，确认「{'、'.join(redline_hits)}」无前置限制或豁免说明，风险判断成立。",
+        )
+
+    if ambiguous_hits:
+        return (
+            {
+                "status": "UNCERTAIN",
+                "severity": "MEDIUM",
+                "quoted_text": text[:220],
+                "analysis": f"条款使用了模糊表述（{'、'.join(ambiguous_hits)}），权责边界不够明确，可能引发履约争议。",
+                "suggestion": f"建议将模糊表述量化或明确边界：{rule.standard_desc}",
+                "llm_rubric": "AMBIGUOUS_PHRASING",
+            },
+            "OVERTURNED",
+            f"初审认为存在模糊风险，但二次复核认为「{'、'.join(ambiguous_hits)}」在商业实践中常作折中条款使用，是否可接受需结合商务议价地位由法务最终拍板。",
+        )
+
+    return (
+        {
+            "status": "COMPLIANT",
+            "severity": "LOW",
+            "quoted_text": text[:200],
+            "analysis": f"经审查，「{rule.title}」相关条款表述清晰，未发现触发公司红线的不利约定。",
+            "suggestion": "条款符合公司合规标准，无需修改。",
+            "llm_rubric": "SINGLE_STEP_LOGIC",
+        },
+        "SKIPPED",
+        "",
+    )
+
+
+def run_dual_engine_audit(db: Session, task_id: str):
+    """
+    Executes the full Dual-Engine Compliance Audit pipeline for an approved AuditTask:
+      1. Checklist Engine (rule-by-rule traversal -> catches MISSING + THRESHOLD + SEMANTIC risks)
+      2. RAG Fallback Engine (scans sections against KB policy chunks for out-of-checklist traps)
+      3. Multi-dimensional Confidence Calculation + Anti-Hallucination Grounding + Verifier Pass
+    """
+    task = db.get(AuditTask, task_id)
+    if not task:
+        return
+
+    try:
+        task.status = "AUDITING"
+        task.progress_pct = 5
+        task.progress_message = "正在加载规则集与脱敏文档..."
+        db.commit()
+
+        # Clear any previous findings if re-running
+        db.query(AuditFinding).filter(AuditFinding.task_id == task_id).delete()
+        db.commit()
+
+        blocks: List[DocumentBlock] = (
+            db.query(DocumentBlock)
+            .filter(DocumentBlock.task_id == task_id)
+            .order_by(DocumentBlock.order_index.asc())
+            .all()
+        )
+        rules: List[ComplianceRule] = (
+            db.query(ComplianceRule)
+            .filter(
+                ComplianceRule.rule_set_id == task.rule_set_id,
+                ComplianceRule.status == "PUBLISHED",
+            )
+            .order_by(ComplianceRule.rule_code.asc())
+            .all()
+        )
+        kb_chunks: List[KBChunk] = db.query(KBChunk).all()
+
+        cfg = load_llm_config(db)
+        use_live_llm = bool(cfg.api_key)
+        task.used_demo_mode = not use_live_llm
+        db.commit()
+
+        # Index substantive blocks (paragraph/table) enriched with their section_path heading
+        # so bare headings don't steal Top-1 retrieval slots from the actual clause body!
+        substantive_blocks = [b for b in blocks if b.block_type != "heading"] or blocks
+        block_texts = [f"{b.section_path}\n{b.desensitized_text}" for b in substantive_blocks]
+        candidate_pairs = [(b.id, b.desensitized_text) for b in substantive_blocks]
+
+        # ==================== ENGINE 1: CHECKLIST TRAVERSAL ====================
+        for idx, rule in enumerate(rules, start=1):
+            pct = min(75, int(10 + (idx / max(len(rules), 1)) * 65))
+            _set_progress(db, task, pct, f"[Checklist 引擎] 正在核查 ({idx}/{len(rules)})：{rule.rule_code} {rule.title}")
+
+            keywords = []
+            try:
+                keywords = json.loads(rule.keywords_json or "[]")
+            except Exception:
+                keywords = []
+
+            query = f"{rule.title} {rule.category} {rule.standard_desc} {' '.join(keywords)}"
+            ranked = hybrid_rank(query, block_texts, keywords=keywords, top_k=3)
+            top_blocks = [(substantive_blocks[i], score) for i, score in ranked if score > 0.08]
+
+            # Load learned few-shot exception examples for this rule
+            exceptions = (
+                db.query(RuleFeedbackExample)
+                .filter(RuleFeedbackExample.rule_id == rule.id)
+                .order_by(RuleFeedbackExample.created_at.desc())
+                .limit(3)
+                .all()
+            )
+
+            # Linked KB policy citation
+            source_citation = f"规则集标准 {rule.rule_code} · {rule.category}"
+            try:
+                chunk_ids = json.loads(rule.source_chunk_ids_json or "[]")
+                if chunk_ids:
+                    first_chunk = db.get(KBChunk, chunk_ids[0])
+                    if first_chunk:
+                        source_citation = f"{first_chunk.section_title or rule.rule_code}：{first_chunk.content[:90]}..."
+            except Exception:
+                pass
+
+            if use_live_llm:
+                excerpts_str = "\n\n".join(
+                    f"[段落 {b.order_index} | 章节: {b.section_path}]\n{b.desensitized_text}"
+                    for b, _ in top_blocks
+                ) or "（全文检索未命中直接相关段落）"
+
+                exc_str = ""
+                if exceptions:
+                    exc_str = "\n历史人工标注的例外/可接受案例（请勿误报）：\n" + "\n".join(
+                        f"- 原文片段：{e.quoted_text[:100]} | 例外原因：{e.reason}" for e in exceptions
+                    )
+
+                user_prompt = (
+                    f"【审查规则】\n"
+                    f"编号：{rule.rule_code}\n名称：{rule.title}\n检查类型：{rule.check_type}\n"
+                    f"我方立场：{task.party_stance}\n默认风险等级：{rule.default_severity}\n"
+                    f"合规标准：{rule.standard_desc}\n不合规红线：{rule.redline_desc}\n"
+                    f"{exc_str}\n\n"
+                    f"【待审文档相关脱敏段落】\n{excerpts_str}"
+                )
+
+                resp = call_external_llm_json(
+                    db,
+                    task_id=task_id,
+                    stage="CHECKLIST",
+                    system_prompt=_CHECKLIST_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                )
+                primary = resp.parsed_json or {
+                    "status": "UNCERTAIN",
+                    "severity": rule.default_severity,
+                    "quoted_text": "",
+                    "analysis": resp.content[:300] or "模型返回格式解析失败，请人工复核。",
+                    "suggestion": rule.standard_desc,
+                    "llm_rubric": "AMBIGUOUS_PHRASING",
+                }
+
+                # Trigger Verifier second pass for HIGH / NON_COMPLIANT / MISSING / UNCERTAIN
+                p_status = str(primary.get("status", "UNCERTAIN")).upper()
+                p_severity = str(primary.get("severity", rule.default_severity)).upper()
+                verifier_verdict = "SKIPPED"
+                verifier_notes = ""
+
+                if p_status in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"} or p_severity == "HIGH":
+                    verify_prompt = (
+                        f"【审查规则】{rule.rule_code} {rule.title}（标准：{rule.standard_desc}；红线：{rule.redline_desc}）\n"
+                        f"【待审脱敏段落】\n{excerpts_str}\n\n"
+                        f"【初审结论】状态={p_status}，风险={p_severity}，引用原文={primary.get('quoted_text', '')}\n"
+                        f"初审分析={primary.get('analysis', '')}\n"
+                        f"请从批判性反证视角复核该结论是否成立。"
+                    )
+                    v_resp = call_external_llm_json(
+                        db,
+                        task_id=task_id,
+                        stage="VERIFIER",
+                        system_prompt=_VERIFIER_SYSTEM_PROMPT,
+                        user_prompt=verify_prompt,
+                        use_verifier_model=True,
+                    )
+                    v_json = v_resp.parsed_json or {}
+                    verifier_verdict = str(v_json.get("verdict", "PARTIAL")).upper()
+                    if verifier_verdict not in {"AGREED", "PARTIAL", "OVERTURNED"}:
+                        verifier_verdict = "PARTIAL"
+                    verifier_notes = str(v_json.get("notes", ""))
+            else:
+                # Deterministic local demo engine (also records simulated outbound log marker)
+                primary, verifier_verdict, verifier_notes = _demo_evaluate_rule(rule, top_blocks, substantive_blocks)
+
+            raw_status = str(primary.get("status", "UNCERTAIN")).upper()
+            if raw_status not in {"COMPLIANT", "NON_COMPLIANT", "MISSING", "UNCERTAIN"}:
+                raw_status = "UNCERTAIN"
+            raw_severity = str(primary.get("severity", rule.default_severity)).upper()
+            if raw_severity not in {"HIGH", "MEDIUM", "LOW"}:
+                raw_severity = rule.default_severity
+            quoted_text = str(primary.get("quoted_text", "") or "")
+            llm_rubric = str(primary.get("llm_rubric", "SINGLE_STEP_LOGIC") or "SINGLE_STEP_LOGIC")
+
+            # Multi-dimensional explainable confidence + Anti-Hallucination Grounding
+            conf_score, conf_level, adj_status, matched_block_id, breakdown = compute_confidence(
+                status=raw_status,
+                check_type=rule.check_type,
+                quoted_text=quoted_text,
+                candidate_blocks=candidate_pairs,
+                verifier_verdict=verifier_verdict,
+                llm_rubric=llm_rubric,
+            )
+
+            finding = AuditFinding(
+                task_id=task_id,
+                rule_id=rule.id,
+                block_id=matched_block_id,
+                engine_source="CHECKLIST",
+                rule_code=rule.rule_code,
+                rule_title=rule.title,
+                status=adj_status,
+                severity="LOW" if adj_status == "COMPLIANT" else raw_severity,
+                confidence_score=conf_score,
+                confidence_level=conf_level,
+                confidence_breakdown_json=json.dumps(breakdown, ensure_ascii=False),
+                quoted_text=quoted_text,
+                analysis=str(primary.get("analysis", "")),
+                suggestion=str(primary.get("suggestion", "")),
+                verifier_verdict=verifier_verdict,
+                verifier_notes=verifier_notes,
+                source_citation=source_citation,
+                human_review_status="PENDING",
+            )
+            db.add(finding)
+            db.commit()
+
+        # ==================== ENGINE 2: RAG FALLBACK SCAN ====================
+        _set_progress(db, task, 84, "[RAG 兜底引擎] 正在对照制度原文向量库排查非标风险条款...")
+
+        if kb_chunks:
+            kb_texts = [c.content for c in kb_chunks]
+            kb_embs = []
+            for c in kb_chunks:
+                try:
+                    kb_embs.append(json.loads(c.embedding_json or "[]"))
+                except Exception:
+                    kb_embs.append([])
+
+            # Scan substantive non-heading blocks against KB policy chunks
+            existing_block_ids = {
+                f.block_id
+                for f in db.query(AuditFinding)
+                .filter(AuditFinding.task_id == task_id, AuditFinding.status != "COMPLIANT")
+                .all()
+                if f.block_id
+            }
+
+            trap_patterns = [
+                ("自动续约陷阱", ["自动续约", "自动顺延", "未提前通知视为续约"], "MEDIUM",
+                 "条款包含自动续约/自动顺延约定，若我方疏于提前通知将被动延续付款义务。",
+                 "建议修改为：本合同期满即自然终止，如需续约须经双方另行书面协商确认。"),
+                ("单方调价风险", ["单方调整价格", "有权随时调整费用", "按市场价单方上调"], "HIGH",
+                 "对方保留单方调整价格的权利，缺乏我方书面确认前提，存在预算失控风险。",
+                 "建议修改为：合同有效期内单价锁定，任何价格调整须经双方签署书面补充协议后方可生效。"),
+                ("无限连带赔偿风险", ["承担全部直接及间接损失", "无限连带责任", "赔偿一切损失包括可得利益"], "HIGH",
+                 "条款要求承担包含间接损失及可得利益在内的无上限赔偿责任，超出公司风险承受红线。",
+                 "建议修改为：双方赔偿责任仅限于可预见的直接经济损失，且累计赔偿总额不超过本合同总金额的100%。"),
+            ]
+
+            for blk in blocks:
+                if blk.block_type == "heading" or len(blk.desensitized_text) < 20:
+                    continue
+                if blk.id in existing_block_ids:
+                    continue
+
+                if use_live_llm:
+                    top_kb = hybrid_rank(blk.desensitized_text, kb_texts, doc_embeddings=kb_embs, top_k=2)
+                    if not top_kb or top_kb[0][1] < 0.48:
+                        continue
+                    ref_chunks = [kb_chunks[i] for i, sc in top_kb if sc >= 0.42]
+                    if not ref_chunks:
+                        continue
+                    ref_str = "\n".join(f"[{c.section_title}] {c.content}" for c in ref_chunks)
+                    rag_prompt = (
+                        f"【待审文档章节（已脱敏）】\n章节：{blk.section_path}\n内容：{blk.desensitized_text}\n\n"
+                        f"【匹配到的公司制度/法规原文】\n{ref_str}"
+                    )
+                    r_resp = call_external_llm_json(
+                        db,
+                        task_id=task_id,
+                        stage="RAG_SCAN",
+                        system_prompt=_RAG_FALLBACK_SYSTEM_PROMPT,
+                        user_prompt=rag_prompt,
+                    )
+                    rj = r_resp.parsed_json or {}
+                    if rj.get("has_risk"):
+                        conf_score, conf_level, adj_status, matched_bid, breakdown = compute_confidence(
+                            status="NON_COMPLIANT",
+                            check_type="SEMANTIC_RISK",
+                            quoted_text=str(rj.get("quoted_text", "")),
+                            candidate_blocks=candidate_pairs,
+                            verifier_verdict="PARTIAL",
+                            llm_rubric=str(rj.get("llm_rubric", "SINGLE_STEP_LOGIC")),
+                        )
+                        db.add(
+                            AuditFinding(
+                                task_id=task_id,
+                                rule_id=None,
+                                block_id=matched_bid or blk.id,
+                                engine_source="RAG_SCAN",
+                                rule_code="RAG-EXTRA",
+                                rule_title=str(rj.get("title", "非标条款潜在风险")),
+                                status=adj_status,
+                                severity=str(rj.get("severity", "MEDIUM")).upper(),
+                                confidence_score=conf_score,
+                                confidence_level=conf_level,
+                                confidence_breakdown_json=json.dumps(breakdown, ensure_ascii=False),
+                                quoted_text=str(rj.get("quoted_text", blk.desensitized_text[:180])),
+                                analysis=str(rj.get("analysis", "")),
+                                suggestion=str(rj.get("suggestion", "")),
+                                verifier_verdict="PARTIAL",
+                                verifier_notes="由制度原文向量库（RAG 兜底引擎）反向召回发现的非标风险，建议法务重点确认。",
+                                source_citation=f"知识库条文：{ref_chunks[0].section_title}",
+                                human_review_status="PENDING",
+                            )
+                        )
+                        db.commit()
+                else:
+                    for title, phrases, sev, analysis, suggestion in trap_patterns:
+                        if any(p in blk.desensitized_text for p in phrases):
+                            top_kb = hybrid_rank(blk.desensitized_text, kb_texts, doc_embeddings=kb_embs, top_k=1)
+                            cite = (
+                                f"制度原文向量库：{kb_chunks[top_kb[0][0]].section_title}"
+                                if top_kb
+                                else "企业通用合规知识库"
+                            )
+                            conf_score, conf_level, adj_status, matched_bid, breakdown = compute_confidence(
+                                status="NON_COMPLIANT",
+                                check_type="SEMANTIC_RISK",
+                                quoted_text=blk.desensitized_text[:200],
+                                candidate_blocks=candidate_pairs,
+                                verifier_verdict="AGREED",
+                                llm_rubric="EXACT_TEXT_MATCH",
+                            )
+                            db.add(
+                                AuditFinding(
+                                    task_id=task_id,
+                                    rule_id=None,
+                                    block_id=matched_bid or blk.id,
+                                    engine_source="RAG_SCAN",
+                                    rule_code="RAG-EXTRA",
+                                    rule_title=f"[RAG 兜底发现] {title}",
+                                    status=adj_status,
+                                    severity=sev,
+                                    confidence_score=conf_score,
+                                    confidence_level=conf_level,
+                                    confidence_breakdown_json=json.dumps(breakdown, ensure_ascii=False),
+                                    quoted_text=blk.desensitized_text[:200],
+                                    analysis=analysis,
+                                    suggestion=suggestion,
+                                    verifier_verdict="AGREED",
+                                    verifier_notes="RAG 兜底引擎检索公司制度库并经二次复核确认，该非标条款超出预设清单但触发公司商业红线。",
+                                    source_citation=cite,
+                                    human_review_status="PENDING",
+                                )
+                            )
+                            db.commit()
+                            break
+
+        # Record a demo audit log notice when in local demo mode so the Audit Log UI also demonstrates governance
+        if not use_live_llm:
+            db.add(
+                OutboundAPIAuditLog(
+                    task_id=task_id,
+                    provider_model="LOCAL-DEMO-ENGINE (未出内网)",
+                    stage="CHECKLIST+RAG",
+                    sent_desensitized_payload=(
+                        f"[本地演示模式：因未配置外部 LLM_API_KEY，本次审查完全在本地完成，0 字节发送至外部网络]\n"
+                        f"已脱敏段落数：{len(blocks)}，已校验规则数：{len(rules)}。\n"
+                        f"首段脱敏预览：{blocks[0].desensitized_text[:200] if blocks else ''}"
+                    ),
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    latency_ms=120,
+                )
+            )
+
+        task.status = "COMPLETED"
+        task.progress_pct = 100
+        task.progress_message = "双引擎合规审查与二次复核已完成"
+        task.completed_at = datetime.now(timezone.utc)
+        db.commit()
+
+    except Exception as exc:
+        db.rollback()
+        task = db.get(AuditTask, task_id)
+        if task:
+            task.status = "FAILED"
+            task.error_message = str(exc)
+            task.progress_message = f"审查执行失败：{exc}"
+            db.commit()

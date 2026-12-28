@@ -1,0 +1,227 @@
+export interface UserInfo {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'ADMIN' | 'LEGAL' | 'BUSINESS';
+  department: string;
+}
+
+export interface RuleSet {
+  id: string;
+  name: string;
+  description: string;
+  doc_type: string;
+  party_stance: string;
+  version: string;
+  is_active: boolean;
+  rule_count: number;
+  published_count: number;
+}
+
+export interface ComplianceRule {
+  id: string;
+  rule_set_id: string;
+  rule_code: string;
+  title: string;
+  category: string;
+  check_type: 'MANDATORY_PRESENCE' | 'THRESHOLD_CHECK' | 'SEMANTIC_RISK';
+  default_severity: 'HIGH' | 'MEDIUM' | 'LOW';
+  standard_desc: string;
+  redline_desc: string;
+  keywords: string[];
+  threshold_config: Record<string, unknown>;
+  source_chunk_count: number;
+  exception_count: number;
+  status: 'DRAFT' | 'PUBLISHED';
+}
+
+export interface DashboardData {
+  user: UserInfo;
+  kpi: {
+    total_docs: number;
+    high_risk_intercepted: number;
+    avg_seconds: number;
+    published_rules: number;
+  };
+  llm_mode: 'LIVE' | 'DEMO';
+  llm_main_model: string;
+  samples: Array<{
+    key: string;
+    title: string;
+    desc: string;
+    doc_type: string;
+    party_stance: string;
+  }>;
+}
+
+export interface TaskListItem {
+  id: string;
+  file_name: string;
+  file_ext: string;
+  doc_type: string;
+  party_stance: string;
+  amount_strategy: string;
+  status: 'PARSING' | 'AWAITING_CONFIRM' | 'AUDITING' | 'COMPLETED' | 'FAILED';
+  progress_pct: number;
+  progress_message: string;
+  used_demo_mode: boolean;
+  has_tracked_changes: boolean;
+  created_at: string | null;
+  completed_at: string | null;
+  summary: {
+    non_compliant: number;
+    missing: number;
+    uncertain: number;
+    compliant: number;
+  };
+}
+
+export interface DetectedEntity {
+  id: string;
+  original: string;
+  placeholder: string;
+  entity_type: string;
+  category_label: string;
+  count: number;
+  enabled: boolean;
+  source: string;
+}
+
+export interface DesensitizationPreview {
+  task: {
+    id: string;
+    file_name: string;
+    doc_type: string;
+    party_stance: string;
+    amount_strategy: string;
+    status: string;
+    has_tracked_changes: boolean;
+    confirmed_at: string | null;
+  };
+  entities: DetectedEntity[];
+  blocks: Array<{
+    id: string;
+    order_index: number;
+    block_type: 'heading' | 'paragraph' | 'table';
+    section_path: string;
+    page_num: number;
+    raw_text: string;
+    desensitized_text: string;
+  }>;
+}
+
+export interface ConfidenceBreakdown {
+  grounding_score: number;
+  grounding_label: string;
+  rule_clarity_score: number;
+  rule_clarity_label: string;
+  consistency_score: number;
+  consistency_label: string;
+  llm_rubric_score: number;
+  llm_rubric_label: string;
+  hallucination_breaker_triggered: boolean;
+  summary_tags: string[];
+}
+
+export interface AuditFinding {
+  id: string;
+  rule_id: string | null;
+  block_id: string | null;
+  engine_source: 'CHECKLIST' | 'RAG_SCAN';
+  rule_code: string;
+  rule_title: string;
+  status: 'COMPLIANT' | 'NON_COMPLIANT' | 'MISSING' | 'UNCERTAIN';
+  effective_status: 'COMPLIANT' | 'NON_COMPLIANT' | 'MISSING' | 'UNCERTAIN';
+  severity: 'HIGH' | 'MEDIUM' | 'LOW';
+  confidence_score: number;
+  confidence_pct: number;
+  confidence_level: 'HIGH' | 'MEDIUM' | 'LOW';
+  confidence_breakdown: ConfidenceBreakdown;
+  quoted_text: string;
+  analysis: string;
+  suggestion: string;
+  verifier_verdict: 'AGREED' | 'PARTIAL' | 'OVERTURNED' | 'SKIPPED';
+  verifier_notes: string;
+  source_citation: string;
+  human_review_status: 'PENDING' | 'ACCEPTED' | 'OVERRIDDEN' | 'FALSE_POSITIVE';
+  human_override_status: string | null;
+  human_notes: string;
+}
+
+export interface ReviewWorkspaceData {
+  task: {
+    id: string;
+    file_name: string;
+    file_ext: string;
+    doc_type: string;
+    party_stance: string;
+    status: string;
+    used_demo_mode: boolean;
+    has_tracked_changes: boolean;
+    can_export_annotated_docx: boolean;
+    completed_at: string | null;
+  };
+  counts: {
+    total: number;
+    compliant: number;
+    non_compliant: number;
+    missing: number;
+    uncertain: number;
+    focus_high_or_low_conf: number;
+  };
+  blocks: Array<{
+    id: string;
+    order_index: number;
+    block_type: 'heading' | 'paragraph' | 'table';
+    section_path: string;
+    page_num: number;
+    text: string;
+  }>;
+  findings: AuditFinding[];
+}
+
+export interface KBDocumentItem {
+  id: string;
+  title: string;
+  doc_type: string;
+  source_filename: string;
+  chunk_count: number;
+  uploaded_by: string;
+  created_at: string | null;
+  chunks: Array<{
+    id: string;
+    chunk_index: number;
+    section_title: string;
+    content: string;
+  }>;
+}
+
+export interface OutboundLogItem {
+  id: string;
+  task_id: string;
+  file_name: string;
+  provider_model: string;
+  stage: string;
+  sent_desensitized_payload: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  latency_ms: number;
+  created_at: string | null;
+}
+
+export interface SystemSettingsData {
+  has_api_key: boolean;
+  llm_api_key_masked: string;
+  llm_base_url: string;
+  llm_main_model: string;
+  llm_verifier_model: string;
+  llm_fast_model: string;
+  file_retention_days: number;
+  presets: Array<{
+    name: string;
+    base_url: string;
+    main_model: string;
+    verifier_model: string;
+    fast_model: string;
+  }>;
+}

@@ -1,0 +1,11 @@
+# Production / Docker extras for pure-CPU Linux servers (Python 3.11)
+-r requirements.txt
+psycopg[binary]>=3.2.0
+pgvector>=0.3.6
+redis>=5.2.0
+celery>=5.4.0
+pymupdf>=1.24.14
+pdfplumber>=0.11.4
+rapidocr-onnxruntime>=1.3.24
+fastembed>=0.4.2
+cryptography>=43.0.0
