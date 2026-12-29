@@ -9,11 +9,12 @@ from typing import Optional
 from urllib.parse import quote
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.auth import get_current_user, require_permission
 from app.config import settings
 from app.database import get_db
 from app.pagination import paginate_query
@@ -34,23 +35,22 @@ from app.schemas import (
     RuleCreate,
     RuleSetCreate,
     RuleUpdate,
+    XlsxImportCommitRequest,
 )
+from app.services.embedding_client import embed_single, embed_texts, load_embedding_config
 from app.services.parser import parse_document
-from app.services.retriever import compute_local_embedding, hybrid_rank, tokenize_zh
+from app.services.retriever import hybrid_rank, tokenize_zh
 from app.services.rule_extractor import extract_rules_from_kb_document
+from app.services.xlsx_xml import normalize_severity, parse_xlsx_workbook
 
 router = APIRouter(prefix="/api/kb", tags=["Knowledge Base & Rules"])
 
 
-def _require_editor_role(db: Session, x_user: Optional[str]):
-    user = db.query(User).filter(User.username == (x_user or "legal")).first()
-    if user and user.role == "BUSINESS":
-        raise HTTPException(status_code=403, detail="权限不足：仅管理员或法务审核员可修改合规知识库与规则清单")
-    return user
-
-
 @router.get("/rule-sets")
-def list_rule_sets(db: Session = Depends(get_db)):
+def list_rule_sets(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     sets = db.query(RuleSet).order_by(RuleSet.created_at.asc()).all()
     out = []
     for rs in sets:
@@ -80,10 +80,9 @@ def list_rule_sets(db: Session = Depends(get_db)):
 @router.post("/rule-sets")
 def create_rule_set(
     body: RuleSetCreate,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     rs = RuleSet(
         name=body.name,
         description=body.description,
@@ -104,6 +103,7 @@ def list_rules(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     keyword: str = Query(""),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     q = db.query(ComplianceRule).filter(ComplianceRule.rule_set_id == rule_set_id)
@@ -133,6 +133,9 @@ def list_rules(
                 "default_severity": r.default_severity,
                 "standard_desc": r.standard_desc,
                 "redline_desc": r.redline_desc,
+                "legal_source": r.legal_source or "",
+                "source_type": r.source_type or "",
+                "owner_department": r.owner_department or "",
                 "keywords": json.loads(r.keywords_json or "[]"),
                 "threshold_config": json.loads(r.threshold_config_json or "{}"),
                 "source_chunk_count": len(source_ids),
@@ -147,13 +150,13 @@ def list_rules(
 def create_rule(
     rule_set_id: str,
     body: RuleCreate,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     if not db.get(RuleSet, rule_set_id):
         raise HTTPException(status_code=404, detail="规则集不存在")
 
+    rule_text = f"{body.title} {body.category} {body.standard_desc} {body.redline_desc} {body.legal_source}"
     rule = ComplianceRule(
         rule_set_id=rule_set_id,
         rule_code=body.rule_code,
@@ -163,8 +166,12 @@ def create_rule(
         default_severity=body.default_severity,
         standard_desc=body.standard_desc,
         redline_desc=body.redline_desc,
+        legal_source=body.legal_source,
+        source_type=body.source_type,
+        owner_department=body.owner_department,
         keywords_json=json.dumps(body.keywords, ensure_ascii=False),
         threshold_config_json=json.dumps(body.threshold_config, ensure_ascii=False),
+        embedding_json=json.dumps(embed_single(rule_text, db=db)),
         status=body.status,
     )
     db.add(rule)
@@ -177,10 +184,9 @@ def create_rule(
 def update_rule(
     rule_id: str,
     body: RuleUpdate,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     rule = db.get(ComplianceRule, rule_id)
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
@@ -199,10 +205,9 @@ def update_rule(
 @router.delete("/rules/{rule_id}")
 def delete_rule(
     rule_id: str,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     rule = db.get(ComplianceRule, rule_id)
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
@@ -214,10 +219,9 @@ def delete_rule(
 @router.post("/rules/batch-delete")
 def batch_delete_rules(
     body: BatchDeleteRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     if not body.ids:
         return {"deleted_count": 0}
     rows = db.query(ComplianceRule).filter(ComplianceRule.id.in_(body.ids)).all()
@@ -232,6 +236,7 @@ def list_kb_documents(
     page: int = Query(1, ge=1),
     page_size: int = Query(5, ge=1, le=50),
     keyword: str = Query(""),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     q = db.query(KBDocument)
@@ -273,7 +278,11 @@ def list_kb_documents(
 
 
 @router.get("/chunks/{chunk_id}")
-def get_kb_chunk_detail(chunk_id: str, db: Session = Depends(get_db)):
+def get_kb_chunk_detail(
+    chunk_id: str,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     chunk = db.get(KBChunk, chunk_id)
     if not chunk:
         raise HTTPException(status_code=404, detail="切片不存在")
@@ -362,10 +371,9 @@ def get_kb_chunk_detail(chunk_id: str, db: Session = Depends(get_db)):
 def update_kb_chunk(
     chunk_id: str,
     body: KBChunkUpdate,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     chunk = db.get(KBChunk, chunk_id)
     if not chunk:
         raise HTTPException(status_code=404, detail="切片不存在")
@@ -378,20 +386,19 @@ def update_kb_chunk(
             raise HTTPException(status_code=400, detail="切片正文不能为空")
         chunk.content = new_content
 
-    # Recompute local embedding vector immediately after edit
-    emb = compute_local_embedding(f"{chunk.section_title} {chunk.content}")
+    # Recompute semantic embedding vector immediately after edit
+    emb = embed_single(f"{chunk.section_title} {chunk.content}", db=db)
     chunk.embedding_json = json.dumps(emb)
     db.commit()
-    return get_kb_chunk_detail(chunk_id, db)
+    return get_kb_chunk_detail(chunk_id, user, db)
 
 
 @router.delete("/chunks/{chunk_id}")
 def delete_kb_chunk(
     chunk_id: str,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     chunk = db.get(KBChunk, chunk_id)
     if not chunk:
         raise HTTPException(status_code=404, detail="切片不存在")
@@ -407,10 +414,9 @@ def delete_kb_chunk(
 @router.post("/chunks/batch-delete")
 def batch_delete_kb_chunks(
     body: BatchDeleteRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     if not body.ids:
         return {"deleted_count": 0}
     chunks = db.query(KBChunk).filter(KBChunk.id.in_(body.ids)).all()
@@ -429,10 +435,9 @@ def batch_delete_kb_chunks(
 @router.post("/documents/batch-delete")
 def batch_delete_kb_documents(
     body: BatchDeleteRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     if not body.ids:
         return {"deleted_count": 0}
     docs = db.query(KBDocument).filter(KBDocument.id.in_(body.ids)).all()
@@ -446,10 +451,9 @@ def batch_delete_kb_documents(
 def batch_publish_rules(
     rule_set_id: str,
     body: BatchPublishRulesRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     q = db.query(ComplianceRule).filter(
         ComplianceRule.rule_set_id == rule_set_id,
         ComplianceRule.status == "DRAFT",
@@ -464,7 +468,11 @@ def batch_publish_rules(
 
 
 @router.get("/rule-sets/{rule_set_id}/export-csv")
-def export_rule_set_csv(rule_set_id: str, db: Session = Depends(get_db)):
+def export_rule_set_csv(
+    rule_set_id: str,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     rs = db.get(RuleSet, rule_set_id)
     if not rs:
         raise HTTPException(status_code=404, detail="规则集不存在")
@@ -519,10 +527,9 @@ def export_rule_set_csv(rule_set_id: str, db: Session = Depends(get_db)):
 async def import_rule_set_csv(
     rule_set_id: str,
     file: UploadFile = File(...),
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     if not db.get(RuleSet, rule_set_id):
         raise HTTPException(status_code=404, detail="规则集不存在")
 
@@ -600,10 +607,9 @@ async def import_rule_set_csv(
 def extract_rules_from_document(
     doc_id: str,
     body: ExtractRulesRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     try:
         return extract_rules_from_kb_document(
             db,
@@ -618,10 +624,9 @@ def extract_rules_from_document(
 @router.delete("/documents/{doc_id}")
 def delete_kb_document(
     doc_id: str,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     doc = db.get(KBDocument, doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail="制度文档不存在")
@@ -635,14 +640,16 @@ async def upload_kb_document(
     file: UploadFile = File(...),
     title: str = Form(""),
     doc_type: str = Form("GENERAL"),
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    user = _require_editor_role(db, x_user)
     orig_name = file.filename or "policy.docx"
     ext = Path(orig_name).suffix.lower()
-    if ext not in {".docx", ".pptx", ".pdf", ".txt", ".md"}:
-        raise HTTPException(status_code=400, detail=f"暂不支持 {ext} 格式（支持 .docx / .pptx / .pdf / .txt / .md）")
+    if ext not in {".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"暂不支持 {ext} 格式（支持 .docx / .pptx / .xlsx / .pdf / .txt / .md）",
+        )
 
     dest = settings.data_path / "uploads" / f"kb_{uuid.uuid4()}{ext}"
     with dest.open("wb") as fp:
@@ -680,8 +687,11 @@ async def upload_kb_document(
     if cur_text.strip():
         chunks_buffer.append((cur_sec, cur_text.strip()))
 
-    for idx, (sec, content) in enumerate(chunks_buffer):
-        emb = compute_local_embedding(f"{sec} {content}")
+    emb_cfg = load_embedding_config(db)
+    chunk_texts = [f"{sec} {content}" for sec, content in chunks_buffer]
+    vectors = embed_texts(chunk_texts, emb_cfg)
+
+    for idx, ((sec, content), emb) in enumerate(zip(chunks_buffer, vectors)):
         db.add(
             KBChunk(
                 kb_document_id=kb_doc.id,
@@ -697,14 +707,294 @@ async def upload_kb_document(
     return {"id": kb_doc.id, "title": kb_doc.title, "chunk_count": kb_doc.chunk_count}
 
 
+@router.post("/import-xlsx/preview")
+async def preview_xlsx_compliance_library(
+    file: UploadFile = File(...),
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    """
+    Parses a multi-sheet .xlsx compliance matrix (e.g. 14 business-domain sheets)
+    and returns sheet summaries, detected headers, sample rows, and smart column mapping.
+    """
+    orig_name = file.filename or "compliance.xlsx"
+    if Path(orig_name).suffix.lower() != ".xlsx":
+        raise HTTPException(status_code=400, detail="请上传标准 .xlsx Excel 文件（若是老版 .xls 请另存为 .xlsx）")
+
+    temp_id = str(uuid.uuid4())
+    dest = settings.data_path / "uploads" / f"xlsx_import_{temp_id}.xlsx"
+    with dest.open("wb") as fp:
+        shutil.copyfileobj(file.file, fp)
+
+    try:
+        sheets = parse_xlsx_workbook(dest)
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Excel 解析失败：{exc}")
+
+    if not sheets:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="未在 Excel 中解析到有效数据表")
+
+    return {
+        "temp_file_id": temp_id,
+        "file_name": orig_name,
+        "sheet_count": len(sheets),
+        "total_rows": sum(len(s.rows) for s in sheets),
+        "default_headers": sheets[0].headers,
+        "suggested_mapping": sheets[0].suggested_mapping,
+        "sheets": [
+            {
+                "name": s.name,
+                "row_count": len(s.rows),
+                "headers": s.headers,
+                "suggested_mapping": s.suggested_mapping,
+                "preview_rows": s.rows[:3],
+            }
+            for s in sheets
+        ],
+    }
+
+
+@router.post("/import-xlsx/commit")
+def commit_xlsx_compliance_library(
+    body: XlsxImportCommitRequest,
+    user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    """
+    Imports selected sheets of a multi-sheet .xlsx compliance library into structured
+    RuleSets & ComplianceRules (preserving 风险编号/业务领域/业务类别/合规义务/合规风险/风险等级/义务溯源/溯源类型/归口部门)
+    and computes real semantic embeddings via the configured embedding engine.
+    """
+    src = settings.data_path / "uploads" / f"xlsx_import_{body.temp_file_id}.xlsx"
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="预览临时文件已过期，请重新上传 Excel 文件")
+
+    sheets = parse_xlsx_workbook(src)
+    selected_set = set(body.selected_sheets) if body.selected_sheets else {s.name for s in sheets}
+    target_sheets = [s for s in sheets if s.name in selected_set]
+    if not target_sheets:
+        raise HTTPException(status_code=400, detail="请至少勾选一个要导入的 Sheet")
+
+    emb_cfg = load_embedding_config(db)
+    created_rule_sets = []
+    total_imported = 0
+    total_skipped = 0
+    created_kb_chunks = 0
+
+    for sh in target_sheets:
+        # Resolve effective column mapping (user overrides or per-sheet auto-detection)
+        cmap = dict(sh.suggested_mapping)
+        for k, v in (body.column_mapping or {}).items():
+            if v is not None and v < len(sh.headers):
+                cmap[k] = v
+
+        # Determine target RuleSet
+        if body.mode == "MERGE" and body.target_rule_set_id:
+            rs = db.get(RuleSet, body.target_rule_set_id)
+            if not rs:
+                raise HTTPException(status_code=404, detail="目标规则集不存在")
+        else:
+            rs_name = f"{sh.name} · 合规义务清单"
+            rs = db.query(RuleSet).filter(RuleSet.name == rs_name).first()
+            if not rs:
+                rs = RuleSet(
+                    name=rs_name,
+                    description=f"从 Excel 合规库工作表「{sh.name}」自动导入的结构化合规义务与风险清单。",
+                    doc_type=body.doc_type,
+                    party_stance=body.party_stance,
+                    version="v1.0",
+                    is_active=True,
+                )
+                db.add(rs)
+                db.flush()
+            created_rule_sets.append({"id": rs.id, "name": rs.name, "sheet": sh.name})
+
+        # Optional RAG policy doc mirror for full traceability
+        kb_doc = None
+        if body.also_index_to_rag:
+            kb_doc = KBDocument(
+                title=f"《Excel合规库 · {sh.name}》",
+                doc_type=body.doc_type,
+                source_filename=f"{sh.name}.xlsx",
+                uploaded_by=user.display_name if user else "法务审核员",
+            )
+            db.add(kb_doc)
+            db.flush()
+
+        existing_codes = {
+            r.rule_code.strip()
+            for r in db.query(ComplianceRule).filter(ComplianceRule.rule_set_id == rs.id).all()
+        }
+
+        pending_rules: List[ComplianceRule] = []
+        pending_rule_texts: List[str] = []
+        pending_chunks: List[KBChunk] = []
+        pending_chunk_texts: List[str] = []
+
+        def _cell(row: List[str], key: str) -> str:
+            idx = cmap.get(key)
+            if idx is None or idx < 0 or idx >= len(row):
+                return ""
+            return row[idx].strip()
+
+        for r_i, row in enumerate(sh.rows, start=1):
+            obligation = _cell(row, "standard_desc")
+            risk = _cell(row, "redline_desc")
+            if not obligation and not risk:
+                total_skipped += 1
+                continue
+
+            domain = _cell(row, "domain") or sh.name
+            category = _cell(row, "category") or domain
+            code = _cell(row, "rule_code") or f"{sh.name[:4]}-{r_i:03d}"
+            if code in existing_codes:
+                total_skipped += 1
+                continue
+            existing_codes.add(code)
+
+            raw_title = _cell(row, "title")
+            if not raw_title:
+                # Build crisp title from 业务类别 + concise head of 合规义务
+                core = (obligation or risk).replace("\n", " ").strip()
+                raw_title = f"{category}：{core[:24]}" if len(core) > 24 else f"{category}：{core}"
+
+            sev = normalize_severity(_cell(row, "default_severity"))
+            legal_src = _cell(row, "legal_source")
+            src_type = _cell(row, "source_type")
+            owner_dept = _cell(row, "owner_department")
+
+            combined_for_kw = f"{domain} {category} {raw_title} {obligation} {risk}"
+            # Classify check_type heuristically
+            if any(c in combined_for_kw for c in ("%", "％", "工作日", "日内", "个月", "小时", "上限", "下限", "不得超过", "不少于")):
+                ctype = "THRESHOLD_CHECK"
+            elif any(c in combined_for_kw for c in ("必须包含", "必须明确", "必须签署", "必备", "须提供", "须提交", "应当约定")):
+                ctype = "MANDATORY_PRESENCE"
+            else:
+                ctype = "SEMANTIC_RISK"
+
+            toks = [t for t in tokenize_zh(combined_for_kw) if len(t) >= 2 and not t.isdigit()]
+            kws = [tok for tok, _ in Counter(toks).most_common(8)]
+
+            chunk_id = None
+            if kb_doc is not None:
+                c_text = (
+                    f"【{code} | {domain} / {category} | 风险等级：{sev}】\n"
+                    f"合规义务：{obligation or '—'}\n"
+                    f"合规风险：{risk or '—'}\n"
+                    f"义务溯源：{legal_src or '—'}（{src_type or '内部规范'}）\n"
+                    f"归口部门：{owner_dept or '—'}"
+                )
+                ch = KBChunk(
+                    kb_document_id=kb_doc.id,
+                    chunk_index=len(pending_chunks),
+                    section_title=f"{code} {raw_title[:40]}",
+                    content=c_text,
+                    embedding_json="[]",
+                )
+                db.add(ch)
+                db.flush()
+                chunk_id = ch.id
+                pending_chunks.append(ch)
+                pending_chunk_texts.append(f"{ch.section_title} {c_text}")
+
+            rule_obj = ComplianceRule(
+                rule_set_id=rs.id,
+                rule_code=code,
+                title=raw_title[:180],
+                category=category[:80],
+                check_type=ctype,
+                default_severity=sev,
+                standard_desc=obligation or risk,
+                redline_desc=risk or f"未履行合规义务：{obligation}",
+                legal_source=legal_src,
+                source_type=src_type[:80],
+                owner_department=owner_dept[:100],
+                keywords_json=json.dumps(kws, ensure_ascii=False),
+                threshold_config_json="{}",
+                source_chunk_ids_json=json.dumps([chunk_id] if chunk_id else []),
+                embedding_json="[]",
+                status="PUBLISHED",
+            )
+            db.add(rule_obj)
+            pending_rules.append(rule_obj)
+            pending_rule_texts.append(f"{domain} {category} {raw_title} {obligation} {risk} {legal_src}")
+            total_imported += 1
+
+        # Compute embeddings in batch via configured real embedding engine (Ollama bge-m3 / API / local)
+        if pending_rule_texts:
+            r_vecs = embed_texts(pending_rule_texts, emb_cfg)
+            for robj, vec in zip(pending_rules, r_vecs):
+                robj.embedding_json = json.dumps(vec)
+        if kb_doc is not None and pending_chunk_texts:
+            c_vecs = embed_texts(pending_chunk_texts, emb_cfg)
+            for ch, vec in zip(pending_chunks, c_vecs):
+                ch.embedding_json = json.dumps(vec)
+            kb_doc.chunk_count = len(pending_chunks)
+            created_kb_chunks += len(pending_chunks)
+
+    db.commit()
+    src.unlink(missing_ok=True)
+    return {
+        "imported_rules": total_imported,
+        "skipped_rows": total_skipped,
+        "created_rule_sets": created_rule_sets,
+        "created_kb_chunks": created_kb_chunks,
+        "embedding_provider": emb_cfg.provider,
+    }
+
+
+@router.post("/reindex-embeddings")
+def reindex_all_embeddings(
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    """Recomputes vectors for all KBChunks and ComplianceRules using the active Embedding engine."""
+    emb_cfg = load_embedding_config(db)
+
+    chunks = db.query(KBChunk).all()
+    if chunks:
+        c_texts = [f"{c.section_title} {c.content}" for c in chunks]
+        c_vecs = embed_texts(c_texts, emb_cfg)
+        for ch, vec in zip(chunks, c_vecs):
+            ch.embedding_json = json.dumps(vec)
+
+    rules = db.query(ComplianceRule).all()
+    if rules:
+        r_texts = [
+            f"{r.category} {r.title} {r.standard_desc} {r.redline_desc} {r.legal_source or ''}"
+            for r in rules
+        ]
+        r_vecs = embed_texts(r_texts, emb_cfg)
+        for r, vec in zip(rules, r_vecs):
+            r.embedding_json = json.dumps(vec)
+
+    db.commit()
+    dim = len(json.loads(chunks[0].embedding_json)) if chunks else (len(json.loads(rules[0].embedding_json)) if rules else 0)
+    return {
+        "reindexed_chunks": len(chunks),
+        "reindexed_rules": len(rules),
+        "provider": emb_cfg.provider,
+        "model": emb_cfg.model if emb_cfg.provider != "LOCAL_HASH" else "local-bigram-hash-128d",
+        "dim": dim,
+    }
+
+
 @router.post("/search")
-def search_kb_chunks(body: KBSearchRequest, db: Session = Depends(get_db)):
+def search_kb_chunks(
+    body: KBSearchRequest,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     chunks = db.query(KBChunk).all()
     if not chunks or not body.query.strip():
         return []
     texts = [f"{c.section_title} {c.content}" for c in chunks]
     embs = [json.loads(c.embedding_json or "[]") for c in chunks]
-    ranked = hybrid_rank(body.query, texts, doc_embeddings=embs, top_k=body.top_k)
+    emb_cfg = load_embedding_config(db)
+    q_emb = embed_single(body.query, cfg=emb_cfg)
+    ranked = hybrid_rank(body.query, texts, doc_embeddings=embs, query_embedding=q_emb, top_k=body.top_k)
 
     doc_map = {d.id: d.title for d in db.query(KBDocument).all()}
     return [
@@ -725,6 +1015,7 @@ def list_exceptions(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     keyword: str = Query(""),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     q = db.query(RuleFeedbackExample)
@@ -752,10 +1043,9 @@ def list_exceptions(
 @router.delete("/exceptions/{example_id}")
 def delete_exception(
     example_id: str,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     ex = db.get(RuleFeedbackExample, example_id)
     if not ex:
         raise HTTPException(status_code=404, detail="例外案例不存在")
@@ -767,10 +1057,9 @@ def delete_exception(
 @router.post("/exceptions/batch-delete")
 def batch_delete_exceptions(
     body: BatchDeleteRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    _user: User = Depends(require_permission("kb:write")),
     db: Session = Depends(get_db),
 ):
-    _require_editor_role(db, x_user)
     if not body.ids:
         return {"deleted_count": 0}
     rows = db.query(RuleFeedbackExample).filter(RuleFeedbackExample.id.in_(body.ids)).all()

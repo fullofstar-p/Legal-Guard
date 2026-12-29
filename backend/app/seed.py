@@ -3,14 +3,18 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.auth import DEFAULT_ROLE_DEFS
 from app.models import (
     ComplianceRule,
     CustomSensitiveTerm,
+    Department,
     KBChunk,
     KBDocument,
+    Role,
     RuleSet,
     User,
 )
+from app.security import hash_password
 from app.services.docx_xml import write_simple_docx
 from app.services.pptx_xml import write_simple_pptx
 from app.services.retriever import compute_local_embedding
@@ -167,16 +171,83 @@ def seed_initial_data(db: Session):
     """Idempotent seed for demo users, rule sets, rules, KB policy chunks, sensitive terms, and sample docs."""
     _ensure_sample_docx_files()
 
-    # 1. Users
+    # 0. System Roles & Default Enterprise Departments (idempotent)
+    for rcode, rdef in DEFAULT_ROLE_DEFS.items():
+        existing_role = db.query(Role).filter(Role.code == rcode).first()
+        if not existing_role:
+            db.add(
+                Role(
+                    code=rcode,
+                    name=rdef["name"],
+                    description=rdef["description"],
+                    permissions_json=json.dumps(rdef["permissions"], ensure_ascii=False),
+                    data_scope=rdef["data_scope"],
+                    is_system=True,
+                )
+            )
+    db.commit()
+
+    default_departments = [
+        ("INFOSEC", "信息安全与合规部", "周明哲", "负责系统安全治理、数据脱敏合规及大模型网关管控", 1),
+        ("LEGAL", "法务合规部", "林清源", "负责企业合规规则库维护、重大合同终审及法务风控", 2),
+        ("PROCUREMENT", "供应链采购部", "王嘉禾", "负责采购合同起草、供应商引入与履约管理", 3),
+        ("TECH", "研发与架构部", "陈思远", "负责技术方案编写、开源合规与系统架构交付", 4),
+    ]
+    dept_by_name = {}
+    for dcode, dname, dmgr, ddesc, dorder in default_departments:
+        d = db.query(Department).filter(Department.name == dname).first()
+        if not d:
+            d = Department(
+                code=dcode,
+                name=dname,
+                manager_name=dmgr,
+                description=ddesc,
+                sort_order=dorder,
+                is_active=True,
+            )
+            db.add(d)
+            db.flush()
+        dept_by_name[dname] = d
+    db.commit()
+
+    # 1. Users (production-grade PBKDF2 password hashes + department link backfill)
+    default_accounts = [
+        ("admin", "周明哲（系统管理员）", "ADMIN", "信息安全与合规部", "Admin@123"),
+        ("legal", "林清源（法务审核员）", "LEGAL", "法务合规部", "Legal@123"),
+        ("business", "王嘉禾（采购经办人）", "BUSINESS", "供应链采购部", "Biz@123"),
+    ]
     if db.query(User).count() == 0:
-        db.add_all(
-            [
-                User(username="legal", display_name="林清源（法务审核员）", role="LEGAL", department="法务合规部"),
-                User(username="admin", display_name="周明哲（系统管理员）", role="ADMIN", department="信息安全与合规部"),
-                User(username="business", display_name="王嘉禾（采购经办人）", role="BUSINESS", department="供应链采购部"),
-            ]
-        )
+        for uname, dname, role, dept, raw_pwd in default_accounts:
+            dept_obj = dept_by_name.get(dept)
+            db.add(
+                User(
+                    username=uname,
+                    display_name=dname,
+                    role=role,
+                    department=dept,
+                    department_id=dept_obj.id if dept_obj else None,
+                    password_hash=hash_password(raw_pwd),
+                    is_active=True,
+                    must_change_password=False,
+                    token_version=1,
+                )
+            )
         db.commit()
+    else:
+        pwd_map = {u: p for u, _, _, _, p in default_accounts}
+        changed = False
+        for existing_user in db.query(User).all():
+            if not existing_user.password_hash:
+                fallback_pwd = pwd_map.get(existing_user.username, "LegalGuard@123")
+                existing_user.password_hash = hash_password(fallback_pwd)
+                existing_user.is_active = True
+                existing_user.token_version = existing_user.token_version or 1
+                changed = True
+            if not existing_user.department_id and existing_user.department in dept_by_name:
+                existing_user.department_id = dept_by_name[existing_user.department].id
+                changed = True
+        if changed:
+            db.commit()
 
     # 2. Custom Sensitive Terms
     if db.query(CustomSensitiveTerm).count() == 0:

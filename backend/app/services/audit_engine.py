@@ -16,6 +16,12 @@ from app.models import (
     RuleFeedbackExample,
 )
 from app.services.confidence import compute_confidence
+from app.services.embedding_client import (
+    EmbeddingRuntimeConfig,
+    embed_single,
+    embed_texts,
+    load_embedding_config,
+)
 from app.services.llm_client import (
     LLMResponse,
     LLMRuntimeConfig,
@@ -68,8 +74,59 @@ _RAG_FALLBACK_SYSTEM_PROMPT = """你是一位资深企业合规审查专家。�
   "llm_rubric": "EXACT_TEXT_MATCH | SINGLE_STEP_LOGIC | CROSS_SECTION_CONTEXT | AMBIGUOUS_PHRASING"
 }"""
 
+_BATCH_FULLTEXT_SYSTEM_PROMPT = """你是一位资深中国企业法务与合规审查专家。
+你将收到：
+1. 待审合同/方案的【脱敏全文】（已按顺序标注段落锚点 [B001]、[B002]...，敏感主体已用 [甲方_主体A] 等占位符脱敏）；
+2. 本批次需要逐项核查的企业内部合规义务清单（1至5条规则，包含合规义务、合规风险、义务溯源、归口部门及历史例外案例）。
+
+核心要求：
+- 请通读【脱敏全文】（包括例外条款、但书、附件与表格），切勿断章取义；
+- 严格依据全文原文与每条规则做出客观判断，绝不编造全文中不存在的内容；
+- 必须对本批次中的每一条规则都输出一条结论，rule_code 必须与输入完全一致；
+- block_tag 必须填写定位到的最核心段落编号（例如 "B012"），若为 MISSING 填 ""；
+- quoted_text 必须逐字复制对应段落中的关键原句（不要改写），若为 MISSING 填 ""。
+
+请仅返回一个合法 JSON 对象，格式如下：
+{
+  "results": [
+    {
+      "rule_code": "与输入规则完全一致的编号",
+      "status": "COMPLIANT | NON_COMPLIANT | MISSING | UNCERTAIN",
+      "severity": "HIGH | MEDIUM | LOW",
+      "block_tag": "如 B012，缺失则填 \"\"",
+      "quoted_text": "逐字复制的原文关键句，缺失则填 \"\"",
+      "analysis": "结合全文上下文与义务溯源的客观合规分析（中文，80-180字）",
+      "suggestion": "具体可执行的条款修改建议或补充条款草稿（若合规可填 \"条款符合公司合规标准，无需修改。\"）",
+      "llm_rubric": "EXACT_TEXT_MATCH | SINGLE_STEP_LOGIC | CROSS_SECTION_CONTEXT | AMBIGUOUS_PHRASING"
+    }
+  ]
+}"""
+
+_BATCH_VERIFIER_SYSTEM_PROMPT = """你是一位独立的企业合规复核专家（Verifier），职责是对初审检出的风险/缺失/存疑项进行批判性反证检查，防止大模型误判、遗漏全文其他章节的例外但书，或编造原文。
+请对照【脱敏全文】逐条核查初审结论：
+- AGREED：全文确有明确依据且无其他章节豁免反例；
+- PARTIAL：结论大体成立但依赖业务前提、或原文表述存在解释空间；
+- OVERTURNED：初审存在明显误读、遗漏全文其他位置的例外条款、或引文与原文不符。
+
+仅返回合法 JSON 对象：
+{
+  "verdicts": [
+    {
+      "rule_code": "与输入完全一致的规则编号",
+      "verdict": "AGREED | PARTIAL | OVERTURNED",
+      "notes": "独立的反证复核观点说明（中文，50-120字）"
+    }
+  ]
+}"""
+
 # Cap Live LLM RAG fallback calls per document to protect latency & token budget
 MAX_RAG_SECTIONS_PER_AUDIT = 8
+# Full-document anchored context mode threshold (zero retrieval recall loss!)
+FULLTEXT_MAX_CHARS = 35000
+BATCH_RULES_PER_CALL = 5
+# Semantic prefiltering threshold for large multi-sheet Excel compliance libraries
+PREFILTER_TRIGGER_RULES = 30
+MAX_RULES_PER_AUDIT = 35
 
 
 @dataclass
@@ -83,6 +140,7 @@ class _RuleJobInput:
     standard_desc: str
     redline_desc: str
     source_citation: str
+    owner_department: str
     preferred_block_ids: List[str]
     excerpts_str: str
     exc_str: str
@@ -386,6 +444,25 @@ def _demo_evaluate_rule(
     redline_hits = [w for w in cfg.get("redline_phrases", []) if w in text]
     ambiguous_hits = [w for w in cfg.get("ambiguous_phrases", []) if w in text]
 
+    # Honest Demo Mode: custom rules imported from Excel / policy docs without deterministic
+    # threshold/redline config cannot be reliably judged without a real LLM — never falsely claim COMPLIANT!
+    if not cfg.get("redline_phrases") and not cfg.get("ambiguous_phrases"):
+        return (
+            {
+                "status": "UNCERTAIN",
+                "severity": rule.default_severity,
+                "quoted_text": text[:180] if best_score >= 0.16 else "",
+                "analysis": (
+                    f"【本地演示模式提示】当前未配置外部大模型 API Key，无法对自定义语义合规义务「{rule.title}」执行深度语义推理。"
+                    f"请在「系统与模型设置」接入免费大模型（如智谱 glm-4-flash、硅基流动免费模型或本地 Ollama）后点击「重新审查」。"
+                ),
+                "suggestion": f"规则合规义务要求：{rule.standard_desc}",
+                "llm_rubric": "AMBIGUOUS_PHRASING",
+            },
+            "PARTIAL",
+            "本地演示模式未执行语义大模型推理，已如实标记为存疑待核以避免误报“合规”。",
+        )
+
     if redline_hits:
         return (
             {
@@ -434,9 +511,10 @@ def _execute_live_checklist_job(cfg: LLMRuntimeConfig, job: _RuleJobInput) -> _R
     try:
         user_prompt = (
             f"【审查规则】\n"
-            f"编号：{job.rule_code}\n名称：{job.title}\n检查类型：{job.check_type}\n"
+            f"编号：{job.rule_code}\n名称：{job.title}\n业务类别：{job.category}\n检查类型：{job.check_type}\n"
             f"我方立场：{job.party_stance}\n默认风险等级：{job.default_severity}\n"
-            f"合规标准：{job.standard_desc}\n不合规红线：{job.redline_desc}\n"
+            f"归口部门：{job.owner_department or '未指定'}\n义务溯源：{job.source_citation}\n"
+            f"合规义务/标准：{job.standard_desc}\n合规风险/红线：{job.redline_desc}\n"
             f"{job.exc_str}\n\n"
             f"【待审文档相关脱敏段落】\n{job.excerpts_str}"
         )
@@ -514,6 +592,178 @@ def _execute_live_checklist_job(cfg: LLMRuntimeConfig, job: _RuleJobInput) -> _R
             llm_logs=logs,
             error_note=str(exc),
         )
+
+
+def _execute_live_batch_fulltext_job(
+    cfg: LLMRuntimeConfig,
+    batch_jobs: List[_RuleJobInput],
+    full_doc_str: str,
+    tag_to_block_id: Dict[str, str],
+) -> List[_RuleJobOutput]:
+    """
+    Full-Document Anchored Context Batch Auditing (up to 5 rules per call):
+    Sends the ENTIRE anchored desensitized document first (enabling LLM prefix prompt caching)
+    along with 1-5 compliance obligations, eliminating retrieval recall loss & slashing API calls ~5x.
+    """
+    logs: List[LLMResponse] = []
+    try:
+        rules_desc_parts = []
+        for idx, job in enumerate(batch_jobs, start=1):
+            part = (
+                f"--- 规则 {idx} ---\n"
+                f"rule_code: {job.rule_code}\n"
+                f"名称: {job.title}（类别：{job.category} | 类型：{job.check_type} | 默认风险：{job.default_severity}）\n"
+                f"我方立场: {job.party_stance} | 归口部门: {job.owner_department or '未指定'}\n"
+                f"义务溯源: {job.source_citation}\n"
+                f"合规义务/标准: {job.standard_desc}\n"
+                f"合规风险/红线: {job.redline_desc}"
+            )
+            if job.exc_str:
+                part += f"\n{job.exc_str}"
+            rules_desc_parts.append(part)
+
+        user_prompt = (
+            f"【待审文档脱敏全文（含段落锚点 [B001]...）】\n{full_doc_str}\n\n"
+            f"【本批次待核查合规义务清单（共 {len(batch_jobs)} 条，请逐一返回结果）】\n"
+            + "\n\n".join(rules_desc_parts)
+        )
+
+        resp = invoke_llm_http(
+            cfg,
+            stage="CHECKLIST_BATCH",
+            system_prompt=_BATCH_FULLTEXT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
+        logs.append(resp)
+
+        raw_parsed = resp.parsed_json or {}
+        items_list = raw_parsed.get("results", []) if isinstance(raw_parsed, dict) else []
+        if not isinstance(items_list, list):
+            items_list = []
+
+        by_code: Dict[str, dict] = {}
+        for item in items_list:
+            if isinstance(item, dict) and item.get("rule_code"):
+                by_code[str(item["rule_code"]).strip()] = item
+
+        # Map each job to its primary result + resolve LLM block_tag anchor
+        primaries: List[Tuple[_RuleJobInput, dict]] = []
+        to_verify: List[Tuple[_RuleJobInput, dict]] = []
+
+        for idx, job in enumerate(batch_jobs):
+            primary = by_code.get(job.rule_code)
+            if primary is None and idx < len(items_list) and isinstance(items_list[idx], dict):
+                primary = items_list[idx]
+            if primary is None:
+                primary = {
+                    "rule_code": job.rule_code,
+                    "status": "UNCERTAIN",
+                    "severity": job.default_severity,
+                    "block_tag": "",
+                    "quoted_text": "",
+                    "analysis": "批量审查返回中未包含该条规则结论，已自动标记为存疑待核。",
+                    "suggestion": job.standard_desc,
+                    "llm_rubric": "AMBIGUOUS_PHRASING",
+                }
+
+            btag = str(primary.get("block_tag", "") or "").strip().strip("[]").upper()
+            if btag in tag_to_block_id:
+                bid = tag_to_block_id[btag]
+                if bid not in job.preferred_block_ids:
+                    job.preferred_block_ids = [bid] + job.preferred_block_ids
+                else:
+                    job.preferred_block_ids = [bid] + [x for x in job.preferred_block_ids if x != bid]
+
+            primaries.append((job, primary))
+            p_st = str(primary.get("status", "UNCERTAIN")).upper()
+            p_sev = str(primary.get("severity", job.default_severity)).upper()
+            if p_st in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"} or p_sev == "HIGH":
+                to_verify.append((job, primary))
+
+        # Batch Verifier pass for all flagged items in this batch (1 fast call instead of N)
+        verifier_map: Dict[str, Tuple[str, str]] = {}
+        if to_verify:
+            try:
+                v_items = []
+                for job, p in to_verify:
+                    v_items.append(
+                        f"- rule_code={job.rule_code} ({job.title})\n"
+                        f"  规则标准：{job.standard_desc}；红线：{job.redline_desc}\n"
+                        f"  初审结论：status={p.get('status')} | severity={p.get('severity')} | block_tag={p.get('block_tag', '')}\n"
+                        f"  引用原文：{p.get('quoted_text', '')}\n"
+                        f"  初审分析：{p.get('analysis', '')}"
+                    )
+                verify_prompt = (
+                    f"【待审文档脱敏全文（含段落锚点）】\n{full_doc_str}\n\n"
+                    f"【待复核初审结论（共 {len(to_verify)} 项）】\n" + "\n".join(v_items)
+                )
+                v_resp = invoke_llm_http(
+                    cfg,
+                    stage="VERIFIER_BATCH",
+                    system_prompt=_BATCH_VERIFIER_SYSTEM_PROMPT,
+                    user_prompt=verify_prompt,
+                    use_verifier_model=True,
+                )
+                logs.append(v_resp)
+                vj = v_resp.parsed_json or {}
+                v_list = vj.get("verdicts", []) if isinstance(vj, dict) else []
+                if isinstance(v_list, list):
+                    for vi in v_list:
+                        if isinstance(vi, dict) and vi.get("rule_code"):
+                            vcode = str(vi["rule_code"]).strip()
+                            verd = str(vi.get("verdict", "PARTIAL")).upper()
+                            if verd not in {"AGREED", "PARTIAL", "OVERTURNED"}:
+                                verd = "PARTIAL"
+                            verifier_map[vcode] = (verd, str(vi.get("notes", "")))
+            except Exception as v_exc:
+                err_msg = f"二次复核模型暂不可用（已自动降级容错）：{str(v_exc)[:120]}"
+                for job, _ in to_verify:
+                    verifier_map[job.rule_code] = ("PARTIAL", err_msg)
+
+        outputs: List[_RuleJobOutput] = []
+        for idx, (job, primary) in enumerate(primaries):
+            p_st = str(primary.get("status", "UNCERTAIN")).upper()
+            p_sev = str(primary.get("severity", job.default_severity)).upper()
+            if p_st in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"} or p_sev == "HIGH":
+                v_verdict, v_notes = verifier_map.get(
+                    job.rule_code,
+                    ("PARTIAL", "复核模型未单独返回此项结论，建议法务人工抽检。"),
+                )
+            else:
+                v_verdict, v_notes = "SKIPPED", ""
+
+            outputs.append(
+                _RuleJobOutput(
+                    job=job,
+                    primary=primary,
+                    verifier_verdict=v_verdict,
+                    verifier_notes=v_notes,
+                    # Attach batch LLM logs on the first item only to avoid duplicate OutboundAPIAuditLog rows
+                    llm_logs=logs if idx == 0 else [],
+                )
+            )
+        return outputs
+    except Exception as exc:
+        outputs = []
+        for idx, job in enumerate(batch_jobs):
+            outputs.append(
+                _RuleJobOutput(
+                    job=job,
+                    primary={
+                        "status": "UNCERTAIN",
+                        "severity": job.default_severity,
+                        "quoted_text": "",
+                        "analysis": f"调用外部模型批量核查时发生异常（已自动隔离，不影响其他批次）：{str(exc)[:180]}",
+                        "suggestion": f"请人工核对此规则或稍后点击「重新审查」。规则标准：{job.standard_desc}",
+                        "llm_rubric": "AMBIGUOUS_PHRASING",
+                    },
+                    verifier_verdict="PARTIAL",
+                    verifier_notes="因初审调用异常触发容错隔离，请人工复核。",
+                    llm_logs=logs if idx == 0 else [],
+                    error_note=str(exc),
+                )
+            )
+        return outputs
 
 
 def _aggregate_blocks_by_section(blocks: List[DocumentBlock]) -> List[_SectionUnit]:
@@ -606,10 +856,19 @@ def run_dual_engine_audit(db: Session, task_id: str):
             .order_by(DocumentBlock.order_index.asc())
             .all()
         )
-        rules: List[ComplianceRule] = (
+
+        # Load rules across all selected rule sets (supports multi-sheet Excel business domains!)
+        try:
+            rs_ids = json.loads(task.rule_set_ids_json or "[]")
+            if not isinstance(rs_ids, list) or not rs_ids:
+                rs_ids = [task.rule_set_id]
+        except Exception:
+            rs_ids = [task.rule_set_id]
+
+        all_rules: List[ComplianceRule] = (
             db.query(ComplianceRule)
             .filter(
-                ComplianceRule.rule_set_id == task.rule_set_id,
+                ComplianceRule.rule_set_id.in_(rs_ids),
                 ComplianceRule.status == "PUBLISHED",
             )
             .order_by(ComplianceRule.rule_code.asc())
@@ -618,6 +877,7 @@ def run_dual_engine_audit(db: Session, task_id: str):
         kb_chunks: List[KBChunk] = db.query(KBChunk).all()
 
         cfg = load_llm_config(db)
+        emb_cfg = load_embedding_config(db)
         use_live_llm = bool(cfg.api_key)
         task.used_demo_mode = not use_live_llm
         db.commit()
@@ -625,6 +885,70 @@ def run_dual_engine_audit(db: Session, task_id: str):
         substantive_blocks = [b for b in blocks if b.block_type != "heading"] or blocks
         block_texts = [f"{b.section_path}\n{b.desensitized_text}" for b in substantive_blocks]
         candidate_pairs = [(b.id, b.desensitized_text) for b in substantive_blocks]
+
+        # Semantic prefiltering when user selects large multi-sheet Excel compliance libraries (>30 rules)
+        rules: List[ComplianceRule] = all_rules
+        if len(all_rules) > PREFILTER_TRIGGER_RULES:
+            _set_progress(
+                db,
+                task,
+                8,
+                f"正在基于语义向量从 {len(all_rules)} 条跨领域合规义务中预筛与本文档最相关的规则...",
+            )
+            doc_digest = "\n".join(
+                f"{b.section_path} {b.desensitized_text}" for b in substantive_blocks[:25]
+            )[:2500]
+            doc_digest_emb = embed_single(doc_digest, cfg=emb_cfg) if emb_cfg.provider != "LOCAL_HASH" else None
+
+            mandatory_high = [
+                r for r in all_rules if r.default_severity == "HIGH" and r.check_type == "MANDATORY_PRESENCE"
+            ][:15]
+            mandatory_ids = {r.id for r in mandatory_high}
+            remaining = [r for r in all_rules if r.id not in mandatory_ids]
+
+            rem_texts = [
+                f"{r.rule_code} {r.title} {r.category} {r.standard_desc} {r.redline_desc}"
+                for r in remaining
+            ]
+            rem_embs = []
+            for r in remaining:
+                try:
+                    rem_embs.append(json.loads(r.embedding_json or "[]"))
+                except Exception:
+                    rem_embs.append([])
+
+            top_k_rem = max(10, MAX_RULES_PER_AUDIT - len(mandatory_high))
+            ranked_rem = hybrid_rank(
+                doc_digest,
+                rem_texts,
+                doc_embeddings=rem_embs,
+                query_embedding=doc_digest_emb,
+                top_k=top_k_rem,
+            )
+            selected_rem = [remaining[i] for i, _ in ranked_rem]
+            rules = mandatory_high + selected_rem
+            _set_progress(
+                db,
+                task,
+                10,
+                f"已从 {len(all_rules)} 条合规义务中精准预筛出 {len(rules)} 条高相关规则（含必备红线）...",
+            )
+
+        # Build anchored full-document text for Full-Context Batch Auditing (zero recall loss for <=35k chars!)
+        full_doc_lines: List[str] = []
+        tag_to_block_id: Dict[str, str] = {}
+        for idx, b in enumerate(substantive_blocks, start=1):
+            tag = f"B{idx:03d}"
+            tag_to_block_id[tag] = b.id
+            sec_label = f" (章节: {b.section_path})" if b.section_path else ""
+            full_doc_lines.append(f"[{tag}]{sec_label} {b.desensitized_text}")
+        full_doc_str = "\n".join(full_doc_lines)
+        use_fulltext_batch = use_live_llm and len(full_doc_str) <= FULLTEXT_MAX_CHARS and len(rules) > 0
+
+        # Precompute dense block embeddings once if long-doc retrieval path needs real semantic vectors
+        block_embs: Optional[List[List[float]]] = None
+        if not use_fulltext_batch and emb_cfg.provider != "LOCAL_HASH" and block_texts:
+            block_embs = embed_texts(block_texts, emb_cfg)
 
         # Prepare all rule jobs upfront on the main DB thread
         prepared_jobs: List[Tuple[ComplianceRule, List[Tuple[DocumentBlock, float]], _RuleJobInput]] = []
@@ -636,7 +960,25 @@ def run_dual_engine_audit(db: Session, task_id: str):
                 keywords = []
 
             query = f"{rule.title} {rule.category} {rule.standard_desc} {' '.join(keywords)}"
-            ranked = hybrid_rank(query, block_texts, keywords=keywords, top_k=3)
+            query_emb = None
+            if not use_fulltext_batch and block_embs is not None:
+                try:
+                    stored_emb = json.loads(rule.embedding_json or "[]")
+                    if stored_emb and len(stored_emb) == len(block_embs[0]):
+                        query_emb = stored_emb
+                except Exception:
+                    pass
+                if query_emb is None:
+                    query_emb = embed_single(query, cfg=emb_cfg)
+
+            ranked = hybrid_rank(
+                query,
+                block_texts,
+                doc_embeddings=block_embs,
+                query_embedding=query_emb,
+                keywords=keywords,
+                top_k=3,
+            )
             top_blocks = [(substantive_blocks[i], score) for i, score in ranked if score > 0.08]
 
             exceptions = (
@@ -647,15 +989,20 @@ def run_dual_engine_audit(db: Session, task_id: str):
                 .all()
             )
 
-            source_citation = f"规则集标准 {rule.rule_code} · {rule.category}"
-            try:
-                chunk_ids = json.loads(rule.source_chunk_ids_json or "[]")
-                if chunk_ids:
-                    first_chunk = db.get(KBChunk, chunk_ids[0])
-                    if first_chunk:
-                        source_citation = f"{first_chunk.section_title or rule.rule_code}：{first_chunk.content[:90]}..."
-            except Exception:
-                pass
+            # Prefer explicit Excel 义务溯源 / 溯源类型, then linked KBChunk, then fallback
+            if rule.legal_source and rule.legal_source.strip():
+                prefix = f"[{rule.source_type.strip()}] " if (rule.source_type and rule.source_type.strip()) else ""
+                source_citation = f"{prefix}{rule.legal_source.strip()}"
+            else:
+                source_citation = f"规则集标准 {rule.rule_code} · {rule.category}"
+                try:
+                    chunk_ids = json.loads(rule.source_chunk_ids_json or "[]")
+                    if chunk_ids:
+                        first_chunk = db.get(KBChunk, chunk_ids[0])
+                        if first_chunk:
+                            source_citation = f"{first_chunk.section_title or rule.rule_code}：{first_chunk.content[:90]}..."
+                except Exception:
+                    pass
 
             excerpts_str = "\n\n".join(
                 f"[段落 {b.order_index} | 章节: {b.section_path}]\n{b.desensitized_text}"
@@ -678,6 +1025,7 @@ def run_dual_engine_audit(db: Session, task_id: str):
                 standard_desc=rule.standard_desc,
                 redline_desc=rule.redline_desc,
                 source_citation=source_citation,
+                owner_department=(rule.owner_department or "").strip(),
                 preferred_block_ids=[b.id for b, _ in top_blocks],
                 excerpts_str=excerpts_str,
                 exc_str=exc_str,
@@ -688,13 +1036,50 @@ def run_dual_engine_audit(db: Session, task_id: str):
         # ==================== ENGINE 1: CHECKLIST TRAVERSAL ====================
         rule_outputs: List[_RuleJobOutput] = []
 
-        if use_live_llm and prepared_jobs:
+        if use_fulltext_batch and prepared_jobs:
+            batches: List[List[_RuleJobInput]] = []
+            for i in range(0, len(prepared_jobs), BATCH_RULES_PER_CALL):
+                batches.append([j for _, _, j in prepared_jobs[i : i + BATCH_RULES_PER_CALL]])
+            workers = min(cfg.max_concurrency, max(1, len(batches)))
+            _set_progress(
+                db,
+                task,
+                12,
+                f"[全文锚点批量引擎] 正以 {workers} 并发将 {len(prepared_jobs)} 条规则分为 {len(batches)} 批对照全文零遗漏核查...",
+            )
+            completed_rules = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(
+                        _execute_live_batch_fulltext_job,
+                        cfg,
+                        batch,
+                        full_doc_str,
+                        tag_to_block_id,
+                    ): batch
+                    for batch in batches
+                }
+                for fut in as_completed(future_map):
+                    batch_outs = fut.result()
+                    for res in batch_outs:
+                        rule_outputs.append(res)
+                        for lg in res.llm_logs:
+                            persist_outbound_log(db, task_id, lg)
+                    completed_rules += len(batch_outs)
+                    pct = min(76, int(12 + (completed_rules / max(len(prepared_jobs), 1)) * 64))
+                    _set_progress(
+                        db,
+                        task,
+                        pct,
+                        f"[全文锚点批量引擎] 已完成 ({completed_rules}/{len(prepared_jobs)}) 条规则及独立复核...",
+                    )
+        elif use_live_llm and prepared_jobs:
             workers = min(cfg.max_concurrency, max(1, len(prepared_jobs)))
             _set_progress(
                 db,
                 task,
                 12,
-                f"[Checklist 并发引擎] 正在以 {workers} 并发核查 {len(prepared_jobs)} 条规则...",
+                f"[Checklist 并发引擎] 超长文档语义检索模式，正以 {workers} 并发核查 {len(prepared_jobs)} 条规则...",
             )
             completed_cnt = 0
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -779,6 +1164,7 @@ def run_dual_engine_audit(db: Session, task_id: str):
                     verifier_verdict=out.verifier_verdict,
                     verifier_notes=out.verifier_notes,
                     source_citation=job.source_citation,
+                    owner_department=job.owner_department,
                     human_review_status="PENDING",
                 )
             )
@@ -811,13 +1197,25 @@ def run_dual_engine_audit(db: Session, task_id: str):
             }
 
             if use_live_llm:
+                # Batch embed sections with real semantic engine when configured
+                sec_embs = (
+                    embed_texts([s.combined_text[:1500] for s in sections], emb_cfg)
+                    if emb_cfg.provider != "LOCAL_HASH"
+                    else [None] * len(sections)
+                )
                 # Pre-rank sections locally against KB chunks and cap to Top-N to slash token costs
                 scored_sections: List[Tuple[float, _SectionUnit, List[Tuple[str, str]]]] = []
-                for sec in sections:
+                for sec, s_emb in zip(sections, sec_embs):
                     # Skip sections where every block is already flagged as non-compliant
                     if all(b.id in existing_block_ids for b in sec.blocks):
                         continue
-                    top_kb = hybrid_rank(sec.combined_text, kb_texts, doc_embeddings=kb_embs, top_k=2)
+                    top_kb = hybrid_rank(
+                        sec.combined_text,
+                        kb_texts,
+                        doc_embeddings=kb_embs,
+                        query_embedding=s_emb,
+                        top_k=2,
+                    )
                     if not top_kb or top_kb[0][1] < 0.42:
                         continue
                     refs = [

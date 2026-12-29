@@ -24,6 +24,7 @@ class UpdateEntitiesRequest(BaseModel):
 class FromSampleRequest(BaseModel):
     sample_key: str  # "purchase_contract" | "tech_proposal"
     rule_set_id: Optional[str] = None
+    rule_set_ids: Optional[List[str]] = None
     amount_strategy: str = "RANGE"
 
 
@@ -50,6 +51,9 @@ class RuleCreate(BaseModel):
     default_severity: str = "MEDIUM"
     standard_desc: str
     redline_desc: str
+    legal_source: str = ""
+    source_type: str = ""
+    owner_department: str = ""
     keywords: List[str] = Field(default_factory=list)
     threshold_config: Dict[str, Any] = Field(default_factory=dict)
     status: str = "PUBLISHED"
@@ -63,6 +67,9 @@ class RuleUpdate(BaseModel):
     default_severity: Optional[str] = None
     standard_desc: Optional[str] = None
     redline_desc: Optional[str] = None
+    legal_source: Optional[str] = None
+    source_type: Optional[str] = None
+    owner_department: Optional[str] = None
     keywords: Optional[List[str]] = None
     threshold_config: Optional[Dict[str, Any]] = None
     status: Optional[str] = None
@@ -105,6 +112,10 @@ class SystemSettingsUpdate(BaseModel):
     llm_fast_model: Optional[str] = None
     file_retention_days: Optional[int] = None
     auto_purge_enabled: Optional[bool] = None
+    embedding_provider: Optional[str] = None  # LOCAL_HASH | OLLAMA | OPENAI_COMPAT
+    embedding_base_url: Optional[str] = None
+    embedding_api_key: Optional[str] = None
+    embedding_model: Optional[str] = None
 
 
 class LLMConnectionTestRequest(BaseModel):
@@ -113,14 +124,87 @@ class LLMConnectionTestRequest(BaseModel):
     llm_main_model: Optional[str] = None
 
 
+class EmbeddingTestRequest(BaseModel):
+    embedding_provider: Optional[str] = None
+    embedding_base_url: Optional[str] = None
+    embedding_api_key: Optional[str] = None
+    embedding_model: Optional[str] = None
+
+
+class XlsxImportCommitRequest(BaseModel):
+    temp_file_id: str
+    mode: str = "PER_SHEET"  # PER_SHEET | MERGE
+    selected_sheets: List[str] = Field(default_factory=list)
+    target_rule_set_id: Optional[str] = None
+    doc_type: str = "PURCHASE"
+    party_stance: str = "NEUTRAL"
+    column_mapping: Dict[str, Optional[int]] = Field(default_factory=dict)
+    also_index_to_rag: bool = True
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str
+    must_change_password: bool = True
+
+
 class UserCreateRequest(BaseModel):
     username: str
     display_name: str
-    role: str = "BUSINESS"  # ADMIN | LEGAL | BUSINESS
-    department: str = "业务部门"
+    role: str = "BUSINESS"  # Any Role.code in roles table
+    department: str = ""
+    department_id: Optional[str] = None
+    password: str = "LegalGuard@123"
+    must_change_password: bool = True
 
 
 class UserUpdateRequest(BaseModel):
     display_name: Optional[str] = None
     role: Optional[str] = None
     department: Optional[str] = None
+    department_id: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+class RoleCreateRequest(BaseModel):
+    code: str
+    name: str
+    description: str = ""
+    permissions: List[str] = Field(default_factory=list)
+    data_scope: str = "OWN"  # ALL | DEPARTMENT | OWN
+
+
+class RoleUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    permissions: Optional[List[str]] = None
+    data_scope: Optional[str] = None
+
+
+class DepartmentCreateRequest(BaseModel):
+    code: str
+    name: str
+    parent_id: Optional[str] = None
+    manager_name: str = ""
+    description: str = ""
+    sort_order: int = 0
+    is_active: bool = True
+
+
+class DepartmentUpdateRequest(BaseModel):
+    code: Optional[str] = None
+    name: Optional[str] = None
+    parent_id: Optional[str] = None
+    manager_name: Optional[str] = None
+    description: Optional[str] = None
+    sort_order: Optional[int] = None
+    is_active: Optional[bool] = None

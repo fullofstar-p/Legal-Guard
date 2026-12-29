@@ -109,29 +109,36 @@ def hybrid_rank(
     query: str,
     documents: List[str],
     doc_embeddings: List[List[float]] | None = None,
+    query_embedding: List[float] | None = None,
     keywords: List[str] | None = None,
     top_k: int = 4,
 ) -> List[Tuple[int, float]]:
     """
     Hybrid retrieval combining BM25 lexical matching + dense vector cosine similarity + exact keyword boost.
-    Returns list of (doc_index, combined_score) sorted descending.
+    Supports both real semantic embeddings (Ollama bge-m3 / external API, e.g. 1024-dim) and local hash fallback.
     """
     if not documents:
         return []
     lex = bm25_scores(query, documents)
-    q_emb = compute_local_embedding(query)
+    q_emb = query_embedding if query_embedding else compute_local_embedding(query)
     if doc_embeddings is None:
         doc_embeddings = [compute_local_embedding(d) for d in documents]
+
+    # When using real high-dim semantic embeddings (>=256d), weight semantic similarity higher!
+    is_real_semantic = len(q_emb) >= 256
+    w_vec = 0.58 if is_real_semantic else 0.33
+    w_lex = 0.32 if is_real_semantic else 0.52
 
     results: List[Tuple[int, float]] = []
     kw_list = [k.strip().lower() for k in (keywords or []) if k.strip()]
 
     for i, doc in enumerate(documents):
-        vec_sim = cosine_similarity(q_emb, doc_embeddings[i]) if i < len(doc_embeddings) else 0.0
+        d_emb = doc_embeddings[i] if i < len(doc_embeddings) else []
+        vec_sim = cosine_similarity(q_emb, d_emb) if (d_emb and len(d_emb) == len(q_emb)) else 0.0
         doc_lower = doc.lower()
         kw_hits = sum(1 for kw in kw_list if kw in doc_lower)
-        kw_boost = min(0.35, kw_hits * 0.14) if kw_list else 0.0
-        score = 0.52 * lex[i] + 0.33 * vec_sim + kw_boost
+        kw_boost = min(0.30, kw_hits * 0.12) if kw_list else 0.0
+        score = w_lex * lex[i] + w_vec * vec_sim + kw_boost
         results.append((i, round(min(1.0, score), 4)))
 
     results.sort(key=lambda x: x[1], reverse=True)

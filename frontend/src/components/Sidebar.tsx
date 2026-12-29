@@ -1,87 +1,195 @@
 import {
   BookOpenCheck,
+  Cpu,
   FileSearch,
+  HardDrive,
+  KeyRound,
   Lock,
-  Settings,
-  UserCheck,
+  LogOut,
+  ShieldCheck,
+  SlidersHorizontal,
+  Users,
 } from 'lucide-react';
 import type { UserInfo } from '../types';
 import { BrandLogo } from './BrandLogo';
 
-export type NavKey = 'workbench' | 'kb' | 'audit-logs' | 'settings';
+export type NavKey =
+  | 'workbench'
+  | 'kb'
+  | 'sensitive-dict'
+  | 'audit-logs'
+  | 'rbac'
+  | 'model-gateway'
+  | 'system-security';
 
 interface SidebarProps {
   activeNav: NavKey;
   onSelectNav: (nav: NavKey) => void;
-  users: UserInfo[];
-  currentUser: UserInfo | null;
-  onSwitchUser: (username: string) => void;
+  currentUser: UserInfo;
+  onOpenChangePassword: () => void;
+  onLogout: () => void;
   llmMode: 'LIVE' | 'DEMO';
 }
 
-const ROLE_LABELS: Record<string, string> = {
-  ADMIN: '系统管理员',
-  LEGAL: '法务审核员',
-  BUSINESS: '业务经办人',
-};
+interface NavItemDef {
+  key: NavKey;
+  label: string;
+  desc: string;
+  icon: typeof FileSearch;
+  anyPerms?: string[]; // Omit -> visible to all authenticated users
+}
 
 export function Sidebar({
   activeNav,
   onSelectNav,
-  users,
   currentUser,
-  onSwitchUser,
+  onOpenChangePassword,
+  onLogout,
   llmMode,
 }: SidebarProps) {
-  const navItems: Array<{ key: NavKey; label: string; icon: typeof FileSearch; desc: string }> = [
-    { key: 'workbench', label: '审查工作台', icon: FileSearch, desc: '上传解析与任务队列' },
-    { key: 'kb', label: '合规知识库', icon: BookOpenCheck, desc: 'Checklist 清单与向量库' },
-    { key: 'audit-logs', label: '出境审计日志', icon: Lock, desc: '脱敏出境文本留痕' },
-    { key: 'settings', label: '系统与模型设置', icon: Settings, desc: '大模型网关与敏感词库' },
+  const isAdmin = currentUser.role === 'ADMIN';
+  const permSet = new Set(currentUser.permissions || []);
+  const hasAny = (list?: string[]) => {
+    if (!list || list.length === 0) return true;
+    if (isAdmin) return true;
+    return list.some((p) => permSet.has(p));
+  };
+
+  const canWriteKB = isAdmin || permSet.has('kb:write');
+
+  const sections: Array<{ title: string; items: NavItemDef[] }> = [
+    {
+      title: '合规业务',
+      items: [
+        {
+          key: 'workbench',
+          label: '审查工作台',
+          desc: '上传解析与任务队列',
+          icon: FileSearch,
+        },
+        {
+          key: 'kb',
+          label: '合规知识库',
+          desc: canWriteKB ? 'Checklist 清单与向量库' : '只读浏览规则与制度',
+          icon: BookOpenCheck,
+        },
+      ],
+    },
+    {
+      title: '安全与审计',
+      items: [
+        {
+          key: 'sensitive-dict',
+          label: '脱敏敏感词库',
+          desc: '自定义敏感词与白名单',
+          icon: SlidersHorizontal,
+          anyPerms: ['sensitive_terms:read', 'sensitive_terms:write'],
+        },
+        {
+          key: 'audit-logs',
+          label: '安全与出境审计',
+          desc: '出境脱敏与权限日志',
+          icon: Lock,
+          anyPerms: ['audit_logs:read', 'security_logs:read'],
+        },
+      ],
+    },
+    {
+      title: '系统与权限',
+      items: [
+        {
+          key: 'rbac',
+          label: '组织与权限中心',
+          desc: '成员 · 角色矩阵 · 部门',
+          icon: Users,
+          anyPerms: ['users:read', 'roles:read', 'departments:read'],
+        },
+        {
+          key: 'model-gateway',
+          label: '模型与向量网关',
+          desc: '大模型 API 与 Embedding',
+          icon: Cpu,
+          anyPerms: ['settings:read', 'settings:write'],
+        },
+        {
+          key: 'system-security',
+          label: '存储与引擎治理',
+          desc: 'OCR 状态与自动销毁',
+          icon: HardDrive,
+          anyPerms: ['settings:read', 'purge:execute'],
+        },
+      ],
+    },
   ];
+
+  const visibleSections = sections
+    .map((sec) => ({
+      ...sec,
+      items: sec.items.filter((item) => hasAny(item.anyPerms)),
+    }))
+    .filter((sec) => sec.items.length > 0);
+
+  const initials = (currentUser.display_name || currentUser.username).slice(0, 1).toUpperCase();
+  const roleBadgeCls =
+    currentUser.role === 'ADMIN'
+      ? 'bg-purple-500/20 text-purple-200 border-purple-400/30'
+      : currentUser.role === 'LEGAL'
+      ? 'bg-blue-500/20 text-blue-200 border-blue-400/30'
+      : 'bg-slate-700 text-slate-200 border-slate-600';
 
   return (
     <aside className="w-64 shrink-0 bg-slate-900 text-slate-200 flex flex-col border-r border-slate-800 select-none">
       {/* Brand Header */}
-      <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-3">
-        <BrandLogo className="w-10 h-10 shrink-0 drop-shadow-sm" />
+      <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-3 shrink-0">
+        <BrandLogo className="w-9 h-9 shrink-0 drop-shadow-sm" />
         <div>
           <div className="font-semibold text-white tracking-tight text-[15px]">法智合规 LegalGuard</div>
           <div className="text-[11px] text-slate-400">本地脱敏 · 双引擎合规审查</div>
         </div>
       </div>
 
-      {/* Navigation */}
-      <nav className="flex-1 px-3 py-4 space-y-1">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const active = activeNav === item.key;
-          return (
-            <button
-              key={item.key}
-              onClick={() => onSelectNav(item.key)}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors ${
-                active
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-              }`}
-            >
-              <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-slate-400'}`} />
-              <div className="min-w-0">
-                <div className="text-sm font-medium leading-tight">{item.label}</div>
-                <div className={`text-[11px] truncate mt-0.5 ${active ? 'text-blue-100' : 'text-slate-500'}`}>
-                  {item.desc}
-                </div>
-              </div>
-            </button>
-          );
-        })}
+      {/* Categorized Permission-Driven Navigation */}
+      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
+        {visibleSections.map((sec) => (
+          <div key={sec.title} className="space-y-1">
+            <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              {sec.title}
+            </div>
+            {sec.items.map((item) => {
+              const Icon = item.icon;
+              const active = activeNav === item.key;
+              return (
+                <button
+                  key={item.key}
+                  onClick={() => onSelectNav(item.key)}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors ${
+                    active
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-slate-400'}`} />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium leading-tight">{item.label}</div>
+                    <div
+                      className={`text-[10px] truncate mt-0.5 ${
+                        active ? 'text-blue-100' : 'text-slate-500'
+                      }`}
+                    >
+                      {item.desc}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        ))}
       </nav>
 
       {/* Engine Status Pill */}
-      <div className="mx-3 mb-3 px-3 py-2.5 rounded-lg bg-slate-800/70 border border-slate-700/70 text-xs">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-slate-400">当前推理引擎</span>
+      <div className="mx-3 mb-2.5 px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/70 text-xs shrink-0">
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400 text-[11px]">推理引擎</span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
               llmMode === 'LIVE'
@@ -92,30 +200,46 @@ export function Sidebar({
             {llmMode === 'LIVE' ? '外部 API 已接通' : '本地演示模式'}
           </span>
         </div>
-        <p className="text-[11px] text-slate-400 leading-relaxed">
-          {llmMode === 'LIVE'
-            ? '仅发送人工确认放行后的脱敏文本至外部模型网关。'
-            : '未配置外部 API Key，使用本地确定性双引擎演示。'}
-        </p>
       </div>
 
-      {/* RBAC Role Switcher */}
-      <div className="p-3 border-t border-slate-800 bg-slate-950/40">
-        <div className="flex items-center gap-2 text-[11px] text-slate-400 mb-1.5 px-1">
-          <UserCheck className="w-3.5 h-3.5 text-blue-400" />
-          <span>当前身份（RBAC 切换演示）</span>
+      {/* Authenticated User Profile & Session Controls */}
+      <div className="p-3 border-t border-slate-800 bg-slate-950/50 space-y-2.5 shrink-0">
+        <div className="flex items-center gap-2.5 px-1">
+          <div className="w-8 h-8 rounded-lg bg-blue-600/25 border border-blue-400/30 text-blue-200 flex items-center justify-center text-xs font-bold shrink-0">
+            {initials}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-semibold text-white truncate">{currentUser.display_name}</div>
+            <div className="flex items-center gap-1.5 mt-0.5">
+              <span className={`px-1.5 py-0.2 rounded border text-[10px] font-medium shrink-0 ${roleBadgeCls}`}>
+                {currentUser.role_name || currentUser.role}
+              </span>
+              <span className="text-[10px] text-slate-500 truncate">{currentUser.department}</span>
+            </div>
+          </div>
         </div>
-        <select
-          value={currentUser?.username || 'legal'}
-          onChange={(e) => onSwitchUser(e.target.value)}
-          className="w-full bg-slate-800 border border-slate-700 text-slate-100 text-xs rounded-md px-2.5 py-2 focus:outline-none focus:ring-1 focus:ring-blue-500"
-        >
-          {users.map((u) => (
-            <option key={u.id} value={u.username}>
-              {u.display_name} · {ROLE_LABELS[u.role] || u.role}
-            </option>
-          ))}
-        </select>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            onClick={onOpenChangePassword}
+            className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition-colors"
+          >
+            <KeyRound className="w-3 h-3" />
+            修改密码
+          </button>
+          <button
+            onClick={onLogout}
+            className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-slate-800 hover:bg-rose-600/80 text-slate-200 hover:text-white text-[11px] font-medium transition-colors"
+          >
+            <LogOut className="w-3 h-3" />
+            退出登录
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1 text-[10px] text-slate-500 px-1">
+          <ShieldCheck className="w-3 h-3 text-emerald-500 shrink-0" />
+          <span className="truncate">动态 RBAC 权限隔离已启用</span>
+        </div>
       </div>
     </aside>
   );

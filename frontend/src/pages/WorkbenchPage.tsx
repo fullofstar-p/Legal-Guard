@@ -58,7 +58,7 @@ export function WorkbenchPage({
   const [statusFilter, setStatusFilter] = useState('');
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
 
-  const [selectedRuleSetId, setSelectedRuleSetId] = useState<string>('');
+  const [selectedRuleSetIds, setSelectedRuleSetIds] = useState<string[]>([]);
   const [amountStrategy, setAmountStrategy] = useState<'RANGE' | 'STRICT' | 'KEEP'>('RANGE');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -67,10 +67,20 @@ export function WorkbenchPage({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (ruleSets.length > 0 && !selectedRuleSetId) {
-      setSelectedRuleSetId(ruleSets[0].id);
+    if (ruleSets.length > 0 && selectedRuleSetIds.length === 0) {
+      setSelectedRuleSetIds([ruleSets[0].id]);
     }
-  }, [ruleSets, selectedRuleSetId]);
+  }, [ruleSets, selectedRuleSetIds.length]);
+
+  const toggleRuleSetSelection = (id: string) => {
+    setSelectedRuleSetIds((prev) => {
+      if (prev.includes(id)) {
+        if (prev.length === 1) return prev; // Keep at least one selected
+        return prev.filter((x) => x !== id);
+      }
+      return [...prev, id];
+    });
+  };
 
   const loadTasks = useCallback(async () => {
     try {
@@ -97,18 +107,18 @@ export function WorkbenchPage({
 
   const handleUploadSubmit = async () => {
     if (!selectedFile) {
-      setError('请先选择需要审查的合同或方案文件（.docx / .pptx / .pdf / .txt / .md）');
+      setError('请先选择需要审查的合同或方案文件（.docx / .pptx / .xlsx / .pdf / .txt / .md）');
       notify('warning', '请先选择待审文件');
       return;
     }
-    if (!selectedRuleSetId) {
-      setError('请选择适用的合规规则集');
+    if (selectedRuleSetIds.length === 0) {
+      setError('请至少选择一个适用的合规规则集');
       return;
     }
     setError('');
     setUploading(true);
     try {
-      const res = await api.uploadTask(selectedFile, selectedRuleSetId, amountStrategy);
+      const res = await api.uploadTask(selectedFile, selectedRuleSetIds, amountStrategy);
       const fname = selectedFile.name;
       setSelectedFile(null);
       notify('success', '文档解析与本地脱敏完成', `已创建审查任务《${fname}》，请确认脱敏实体后放行`);
@@ -215,7 +225,9 @@ export function WorkbenchPage({
     );
   };
 
-  const selectedRuleSet = ruleSets.find((r) => r.id === selectedRuleSetId);
+  const totalSelectedRules = ruleSets
+    .filter((r) => selectedRuleSetIds.includes(r.id))
+    .reduce((acc, r) => acc + r.published_count, 0);
 
   return (
     <div className="p-6 max-w-7xl mx-auto space-y-6">
@@ -224,15 +236,35 @@ export function WorkbenchPage({
         <div>
           <h1 className="text-xl font-bold text-slate-900">合规审查工作台</h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            上传待审合同或技术方案，先在本地完成三层实体脱敏与人工放行，再启动 Checklist + RAG 双引擎分析。
+            上传待审合同或技术方案，先在本地完成三层实体脱敏与人工放行，再启动全文锚点批量 + RAG 双引擎分析。
           </p>
         </div>
-        {dashboard?.llm_mode === 'DEMO' && (
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">
-            <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-            <span>当前为本地零 Key 演示模式 · 可在「系统与模型设置」接入 DeepSeek / 通义千问 API</span>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {dashboard?.embedding_provider && (
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs ${
+                dashboard.embedding_provider === 'LOCAL_HASH'
+                  ? 'bg-slate-100 border-slate-200 text-slate-600'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800 font-medium'
+              }`}
+            >
+              语义向量：
+              {dashboard.embedding_provider === 'OLLAMA'
+                ? `纯离线 Ollama (${dashboard.embedding_model})`
+                : dashboard.embedding_provider === 'OPENAI_COMPAT'
+                ? `语义 API (${dashboard.embedding_model})`
+                : '轻量字词兜底（建议配 Ollama bge-m3）'}
+            </span>
+          )}
+          {dashboard?.llm_mode === 'DEMO' && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+              <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>
+                当前为<strong>本地演示模式</strong>（无法推理自定义 Excel 规则）· 请在「系统与模型设置」接入免费智谱 glm-4-flash 或本地 Ollama
+              </span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* KPI Summary Cards */}
@@ -322,7 +354,7 @@ export function WorkbenchPage({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".docx,.pptx,.pdf,.txt,.md"
+              accept=".docx,.pptx,.xlsx,.pdf,.txt,.md"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -343,38 +375,70 @@ export function WorkbenchPage({
                   点击或拖拽合同 / 方案文件到此处上传
                 </div>
                 <div className="text-xs text-slate-500 mt-1">
-                  支持 <code className="text-slate-700">.docx</code>（支持原生批注回写）、
-                  <code className="text-slate-700">.pptx</code>（幻灯片方案/表格/备注）、
-                  <code className="text-slate-700">.pdf</code>（{dashboard?.ocr_capabilities?.scanned_pdf_ready ? 'RapidOCR 扫描件就绪' : '文字型/Docker内置OCR'}）、
+                  支持 <code className="text-slate-700">.docx</code>（原生批注回写）、
+                  <code className="text-slate-700">.pptx</code>（幻灯片方案）、
+                  <code className="text-slate-700">.xlsx</code>（多表方案/清单）、
+                  <code className="text-slate-700">.pdf</code>（{dashboard?.ocr_capabilities?.scanned_pdf_ready ? 'RapidOCR 就绪' : '文字型/Docker OCR'}）、
                   <code className="text-slate-700">.txt/.md</code>
                 </div>
               </div>
             )}
           </div>
 
-          {/* Stance / RuleSet & Amount Strategy */}
+          {/* Multi-RuleSet Selector & Amount Strategy */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                适用规则集（按文档类型 × 我方立场隔离）
-              </label>
-              <select
-                value={selectedRuleSetId}
-                onChange={(e) => setSelectedRuleSetId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-              >
-                {ruleSets.map((rs) => (
-                  <option key={rs.id} value={rs.id}>
-                    {rs.name} ({rs.version} · {rs.published_count}条)
-                  </option>
-                ))}
-              </select>
-              {selectedRuleSet && (
-                <p className="text-[11px] text-slate-500 mt-1">
-                  类型：{DOC_TYPE_LABEL[selectedRuleSet.doc_type] || selectedRuleSet.doc_type} · 立场：
-                  {STANCE_LABEL[selectedRuleSet.party_stance] || selectedRuleSet.party_stance}
-                </p>
-              )}
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-medium text-slate-700">
+                  适用合规规则集（支持多选业务领域，已选 {selectedRuleSetIds.length} 个 · 共 {totalSelectedRules} 条）
+                </label>
+                {ruleSets.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedRuleSetIds(
+                        selectedRuleSetIds.length === ruleSets.length
+                          ? [ruleSets[0].id]
+                          : ruleSets.map((r) => r.id)
+                      )
+                    }
+                    className="text-[11px] text-blue-600 hover:underline"
+                  >
+                    {selectedRuleSetIds.length === ruleSets.length ? '仅选首项' : '全选领域'}
+                  </button>
+                )}
+              </div>
+              <div className="max-h-32 overflow-y-auto rounded-lg border border-slate-300 bg-slate-50/50 p-2 space-y-1">
+                {ruleSets.map((rs) => {
+                  const checked = selectedRuleSetIds.includes(rs.id);
+                  return (
+                    <label
+                      key={rs.id}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md cursor-pointer text-xs transition-colors ${
+                        checked
+                          ? 'bg-blue-50 text-blue-900 border border-blue-200 font-medium'
+                          : 'hover:bg-white text-slate-700 border border-transparent'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleRuleSetSelection(rs.id)}
+                          className="rounded border-slate-300 text-blue-600 shrink-0"
+                        />
+                        <span className="truncate">{rs.name}</span>
+                      </span>
+                      <span className="text-[10px] text-slate-500 shrink-0">
+                        {rs.published_count}条 · {STANCE_LABEL[rs.party_stance] || rs.party_stance}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                从 14-Sheet Excel 导入后可按合同涉及领域组合勾选（规则超 30 条时自动启用语义预筛）。
+              </p>
             </div>
 
             <div>

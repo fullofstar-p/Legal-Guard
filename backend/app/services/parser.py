@@ -8,6 +8,7 @@ from pypdf import PdfReader
 from app.services.docx_xml import read_docx_structure
 from app.services.ocr_engine import ocr_pdf_page
 from app.services.pptx_xml import read_pptx_structure
+from app.services.xlsx_xml import parse_xlsx_workbook
 
 
 @dataclass
@@ -187,14 +188,54 @@ def parse_text(file_path: Path) -> ParseResult:
     return ParseResult(blocks=blocks, has_tracked_changes=False)
 
 
+def parse_xlsx_as_blocks(file_path: Path) -> ParseResult:
+    sheets = parse_xlsx_workbook(file_path)
+    blocks: List[ParsedBlock] = []
+    order = 0
+    for s_idx, sh in enumerate(sheets, start=1):
+        blocks.append(
+            ParsedBlock(
+                order_index=order,
+                block_type="heading",
+                section_path=sh.name,
+                page_num=s_idx,
+                xml_xpath=f"sheet:{s_idx}:header",
+                raw_text=f"工作表：{sh.name}（共 {len(sh.rows)} 条记录）",
+            )
+        )
+        order += 1
+        for r_idx, row in enumerate(sh.rows, start=1):
+            parts = [
+                f"{sh.headers[c_i]}：{row[c_i]}"
+                for c_i in range(min(len(sh.headers), len(row)))
+                if row[c_i].strip()
+            ]
+            if not parts:
+                continue
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="paragraph",
+                    section_path=sh.name,
+                    page_num=s_idx,
+                    xml_xpath=f"sheet:{s_idx}:r{r_idx}",
+                    raw_text=" | ".join(parts),
+                )
+            )
+            order += 1
+    return ParseResult(blocks=blocks, has_tracked_changes=False)
+
+
 def parse_document(file_path: Path) -> ParseResult:
     ext = file_path.suffix.lower()
     if ext == ".docx":
         return parse_docx(file_path)
     if ext == ".pptx":
         return parse_pptx(file_path)
+    if ext == ".xlsx":
+        return parse_xlsx_as_blocks(file_path)
     if ext == ".pdf":
         return parse_pdf(file_path)
     if ext in {".txt", ".md"}:
         return parse_text(file_path)
-    raise ValueError(f"暂不支持的文件格式: {ext}（支持 .docx / .pptx / .pdf / .txt / .md）")
+    raise ValueError(f"暂不支持的文件格式: {ext}（支持 .docx / .pptx / .xlsx / .pdf / .txt / .md）")

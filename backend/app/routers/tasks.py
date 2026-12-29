@@ -6,10 +6,17 @@ from typing import List, Optional
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from sqlalchemy.orm import Session
 
+from app.auth import (
+    assert_task_access,
+    get_current_user,
+    get_visible_user_ids_for_scope,
+    serialize_user,
+    user_has_permission,
+)
 from app.config import settings
 from app.database import SessionLocal, get_db
 from app.pagination import paginate_query
@@ -38,6 +45,7 @@ from app.services.desensitizer import (
     entities_to_dicts,
     restore_text,
 )
+from app.services.embedding_client import load_embedding_config
 from app.services.llm_client import load_llm_config
 from app.services.ocr_engine import get_ocr_capabilities
 from app.services.parser import parse_document
@@ -51,17 +59,38 @@ from app.services.report_exporter import (
 router = APIRouter(prefix="/api/tasks", tags=["Audit Tasks"])
 
 
-def _get_current_user(
-    db: Session,
-    x_user_username: Optional[str] = None,
-) -> User:
-    uname = (x_user_username or "legal").strip()
-    user = db.query(User).filter(User.username == uname).first()
-    if not user:
-        user = db.query(User).first()
-    if not user:
-        raise HTTPException(status_code=500, detail="系统未初始化默认用户")
-    return user
+def _parse_rule_set_ids(
+    rule_set_id: Optional[str] = None,
+    rule_set_ids_raw: Optional[object] = None,
+) -> List[str]:
+    ids: List[str] = []
+    if isinstance(rule_set_ids_raw, list):
+        for item in rule_set_ids_raw:
+            s = str(item or "").strip()
+            if s and s not in ids:
+                ids.append(s)
+    elif isinstance(rule_set_ids_raw, str) and rule_set_ids_raw.strip():
+        raw = rule_set_ids_raw.strip()
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        s = str(item or "").strip()
+                        if s and s not in ids:
+                            ids.append(s)
+            except Exception:
+                pass
+        else:
+            for part in raw.split(","):
+                s = part.strip()
+                if s and s not in ids:
+                    ids.append(s)
+    if rule_set_id and rule_set_id.strip():
+        s = rule_set_id.strip()
+        if s not in ids:
+            ids.insert(0, s)
+    return ids
 
 
 def _create_task_from_file(
@@ -72,10 +101,22 @@ def _create_task_from_file(
     original_filename: str,
     rule_set_id: str,
     amount_strategy: str,
+    rule_set_ids: Optional[List[str]] = None,
 ) -> AuditTask:
-    rule_set = db.get(RuleSet, rule_set_id)
-    if not rule_set:
+    all_rs_ids = _parse_rule_set_ids(rule_set_id, rule_set_ids)
+    if not all_rs_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个合规规则集")
+
+    valid_sets: List[RuleSet] = []
+    for rid in all_rs_ids:
+        rs = db.get(RuleSet, rid)
+        if rs:
+            valid_sets.append(rs)
+    if not valid_sets:
         raise HTTPException(status_code=404, detail="未找到指定的合规规则集")
+
+    rule_set = valid_sets[0]
+    valid_rs_ids = [rs.id for rs in valid_sets]
 
     parse_res = parse_document(src_path)
     if not parse_res.blocks:
@@ -97,9 +138,11 @@ def _create_task_from_file(
     ret_days = int(ret_row.value) if ret_row and ret_row.value.isdigit() else settings.file_retention_days
     expires_at = datetime.now(timezone.utc) + timedelta(days=ret_days)
     ocr_note = f"（其中 {parse_res.ocr_pages_count} 页扫描件经本地 RapidOCR 识别）" if parse_res.ocr_pages_count else ""
+    rs_note = f" · 已关联 {len(valid_rs_ids)} 个业务领域规则集" if len(valid_rs_ids) > 1 else ""
     task = AuditTask(
         user_id=user.id,
         rule_set_id=rule_set.id,
+        rule_set_ids_json=json.dumps(valid_rs_ids, ensure_ascii=False),
         file_name=original_filename,
         file_ext=src_path.suffix.lower(),
         file_path=str(src_path),
@@ -108,7 +151,7 @@ def _create_task_from_file(
         amount_strategy=amount_strategy,
         status="AWAITING_CONFIRM",
         progress_pct=25,
-        progress_message=f"本地解析与三层实体脱敏已完成{ocr_note}，等待人工确认放行",
+        progress_message=f"本地解析与三层实体脱敏已完成{ocr_note}{rs_note}，等待人工确认放行",
         has_tracked_changes=parse_res.has_tracked_changes,
         file_expires_at=expires_at,
     )
@@ -151,13 +194,13 @@ def _run_audit_background(task_id: str):
 
 @router.get("/dashboard")
 def get_dashboard_stats(
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
     task_q = db.query(AuditTask)
-    if user.role == "BUSINESS":
-        task_q = task_q.filter(AuditTask.user_id == user.id)
+    visible_uids = get_visible_user_ids_for_scope(db, user)
+    if visible_uids is not None:
+        task_q = task_q.filter(AuditTask.user_id.in_(visible_uids))
     tasks = task_q.all()
     task_ids = [t.id for t in tasks]
 
@@ -176,6 +219,7 @@ def get_dashboard_stats(
 
     published_rules = db.query(ComplianceRule).filter(ComplianceRule.status == "PUBLISHED").count()
     llm_cfg = load_llm_config(db)
+    emb_cfg = load_embedding_config(db)
 
     completed_durations = []
     for t in tasks:
@@ -186,13 +230,7 @@ def get_dashboard_stats(
     avg_sec = int(sum(completed_durations) / len(completed_durations)) if completed_durations else 42
 
     return {
-        "user": {
-            "id": user.id,
-            "username": user.username,
-            "display_name": user.display_name,
-            "role": user.role,
-            "department": user.department,
-        },
+        "user": serialize_user(user, db),
         "kpi": {
             "total_docs": len(tasks),
             "high_risk_intercepted": high_risk_count,
@@ -201,6 +239,8 @@ def get_dashboard_stats(
         },
         "llm_mode": "LIVE" if llm_cfg.api_key else "DEMO",
         "llm_main_model": llm_cfg.main_model if llm_cfg.api_key else "本地演示推理引擎（未配置外部 API Key）",
+        "embedding_provider": emb_cfg.provider,
+        "embedding_model": emb_cfg.model if emb_cfg.provider != "LOCAL_HASH" else "本地轻量字词哈希 (128d)",
         "ocr_capabilities": get_ocr_capabilities(),
         "samples": [
             {
@@ -234,13 +274,13 @@ def list_tasks(
     page_size: int = Query(10, ge=1, le=100),
     keyword: str = Query(""),
     status: str = Query(""),
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
     q = db.query(AuditTask)
-    if user.role == "BUSINESS":
-        q = q.filter(AuditTask.user_id == user.id)
+    visible_uids = get_visible_user_ids_for_scope(db, user)
+    if visible_uids is not None:
+        q = q.filter(AuditTask.user_id.in_(visible_uids))
     if keyword.strip():
         q = q.filter(AuditTask.file_name.ilike(f"%{keyword.strip()}%"))
     if status.strip():
@@ -284,15 +324,13 @@ def list_tasks(
 @router.delete("/{task_id}")
 def delete_task(
     task_id: str,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="审查任务不存在")
-    if user.role == "BUSINESS" and task.user_id != user.id:
-        raise HTTPException(status_code=403, detail="权限不足：仅可删除本人创建的审查任务")
+    assert_task_access(task, user, db)
     p = Path(task.file_path)
     if p.exists():
         try:
@@ -307,15 +345,15 @@ def delete_task(
 @router.post("/batch-delete")
 def batch_delete_tasks(
     body: BatchDeleteRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if not body.ids:
         return {"deleted_count": 0}
-    user = _get_current_user(db, x_user)
     q = db.query(AuditTask).filter(AuditTask.id.in_(body.ids))
-    if user.role == "BUSINESS":
-        q = q.filter(AuditTask.user_id == user.id)
+    visible_uids = get_visible_user_ids_for_scope(db, user)
+    if visible_uids is not None:
+        q = q.filter(AuditTask.user_id.in_(visible_uids))
     tasks = q.all()
     for task in tasks:
         p = Path(task.file_path)
@@ -332,19 +370,23 @@ def batch_delete_tasks(
 @router.post("/upload")
 async def upload_and_desensitize(
     file: UploadFile = File(...),
-    rule_set_id: str = Form(...),
+    rule_set_id: str = Form(""),
+    rule_set_ids: str = Form(""),
     amount_strategy: str = Form("RANGE"),
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
     orig_name = file.filename or "document.docx"
     ext = Path(orig_name).suffix.lower()
-    if ext not in {".docx", ".pptx", ".pdf", ".txt", ".md"}:
+    if ext not in {".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md"}:
         raise HTTPException(
             status_code=400,
-            detail=f"暂不支持 {ext}，请上传 .docx / .pptx / .pdf / .txt / .md 文件",
+            detail=f"暂不支持 {ext}，请上传 .docx / .pptx / .xlsx / .pdf / .txt / .md 文件",
         )
+
+    parsed_ids = _parse_rule_set_ids(rule_set_id, rule_set_ids)
+    if not parsed_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个合规规则集")
 
     dest = settings.data_path / "uploads" / f"{uuid.uuid4()}{ext}"
     with dest.open("wb") as fp:
@@ -355,7 +397,8 @@ async def upload_and_desensitize(
         user=user,
         src_path=dest,
         original_filename=orig_name,
-        rule_set_id=rule_set_id,
+        rule_set_id=parsed_ids[0],
+        rule_set_ids=parsed_ids,
         amount_strategy=amount_strategy,
     )
     return {"task_id": task.id, "status": task.status}
@@ -364,10 +407,9 @@ async def upload_and_desensitize(
 @router.post("/from-sample")
 def create_from_sample(
     body: FromSampleRequest,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
     sample_map = {
         "purchase_contract": ("2026年度IT设备采购框架合同_样本.docx", "PURCHASE"),
         "tech_proposal": ("智慧园区数据平台技术方案_样本.docx", "PROPOSAL"),
@@ -381,14 +423,14 @@ def create_from_sample(
     if not sample_src.exists():
         raise HTTPException(status_code=404, detail="演示样本文件未生成，请重启后端初始化")
 
-    rule_set_id = body.rule_set_id
-    if not rule_set_id:
+    parsed_ids = _parse_rule_set_ids(body.rule_set_id, body.rule_set_ids)
+    if not parsed_ids:
         rs = db.query(RuleSet).filter(RuleSet.doc_type == default_doc_type, RuleSet.is_active == True).first()
         if not rs:
             rs = db.query(RuleSet).first()
         if not rs:
             raise HTTPException(status_code=404, detail="系统中暂无可用规则集")
-        rule_set_id = rs.id
+        parsed_ids = [rs.id]
 
     dest = settings.data_path / "uploads" / f"{uuid.uuid4()}{sample_src.suffix.lower()}"
     shutil.copy2(sample_src, dest)
@@ -398,17 +440,23 @@ def create_from_sample(
         user=user,
         src_path=dest,
         original_filename=fname,
-        rule_set_id=rule_set_id,
+        rule_set_id=parsed_ids[0],
+        rule_set_ids=parsed_ids,
         amount_strategy=body.amount_strategy,
     )
     return {"task_id": task.id, "status": task.status}
 
 
 @router.get("/{task_id}/desensitization")
-def get_desensitization_preview(task_id: str, db: Session = Depends(get_db)):
+def get_desensitization_preview(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task or not task.vault:
         raise HTTPException(status_code=404, detail="未找到任务或脱敏数据")
+    assert_task_access(task, user, db)
 
     blocks = (
         db.query(DocumentBlock)
@@ -448,11 +496,13 @@ def get_desensitization_preview(task_id: str, db: Session = Depends(get_db)):
 def update_desensitization_entities(
     task_id: str,
     body: UpdateEntitiesRequest,
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     task = db.get(AuditTask, task_id)
     if not task or not task.vault:
         raise HTTPException(status_code=404, detail="未找到任务或脱敏数据")
+    assert_task_access(task, user, db)
 
     blocks = (
         db.query(DocumentBlock)
@@ -490,12 +540,12 @@ def update_desensitization_entities(
                     source="MANUAL",
                 )
             )
-        if body.add_to_global_dict:
+        if body.add_to_global_dict and user_has_permission(user, "sensitive_terms:write", db):
             if not db.query(CustomSensitiveTerm).filter(CustomSensitiveTerm.term == term).first():
                 db.add(CustomSensitiveTerm(term=term, entity_type=body.add_entity_type, is_whitelist=False))
 
-    # Optionally save a whitelisted term globally
-    if body.whitelist_term and body.whitelist_term.strip():
+    # Optionally save a whitelisted term globally (requires sensitive_terms:write)
+    if body.whitelist_term and body.whitelist_term.strip() and user_has_permission(user, "sensitive_terms:write", db):
         wterm = body.whitelist_term.strip()
         existing_wt = db.query(CustomSensitiveTerm).filter(CustomSensitiveTerm.term == wterm).first()
         if existing_wt:
@@ -511,20 +561,20 @@ def update_desensitization_entities(
     task.vault.entities_json = json.dumps(entities_to_dicts(entities), ensure_ascii=False)
     db.commit()
 
-    return get_desensitization_preview(task_id, db)
+    return get_desensitization_preview(task_id, user, db)
 
 
 @router.post("/{task_id}/confirm-and-audit")
 def confirm_desensitization_and_start_audit(
     task_id: str,
     background_tasks: BackgroundTasks,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
     task = db.get(AuditTask, task_id)
     if not task or not task.vault:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
 
     # Enforce human confirmation stamp
     task.vault.confirmed_at = datetime.now(timezone.utc)
@@ -542,16 +592,14 @@ def confirm_desensitization_and_start_audit(
 def re_audit_task(
     task_id: str,
     background_tasks: BackgroundTasks,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Re-run dual-engine audit on an already desensitization-confirmed task (e.g. after rule/model update)."""
-    user = _get_current_user(db, x_user)
     task = db.get(AuditTask, task_id)
     if not task or not task.vault:
         raise HTTPException(status_code=404, detail="未找到审查任务")
-    if user.role == "BUSINESS" and task.user_id != user.id:
-        raise HTTPException(status_code=403, detail="权限不足：仅可重新审查本人提交的任务")
+    assert_task_access(task, user, db)
     if not task.vault.confirmed_at:
         raise HTTPException(status_code=400, detail="该任务尚未完成脱敏放行确认，请先进入脱敏网关确认")
 
@@ -566,10 +614,15 @@ def re_audit_task(
 
 
 @router.get("/{task_id}/status")
-def get_task_status(task_id: str, db: Session = Depends(get_db)):
+def get_task_status(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
     return {
         "id": task.id,
         "status": task.status,
@@ -581,10 +634,15 @@ def get_task_status(task_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{task_id}/review")
-def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
+def get_review_workspace(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
 
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     blocks = (
@@ -662,6 +720,7 @@ def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
                 "verifier_verdict": f.verifier_verdict,
                 "verifier_notes": restore_text(f.verifier_notes, mapping),
                 "source_citation": f.source_citation,
+                "owner_department": f.owner_department or "",
                 "human_review_status": f.human_review_status,
                 "human_override_status": f.human_override_status,
                 "human_notes": f.human_notes,
@@ -680,6 +739,13 @@ def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
         )
     )
 
+    try:
+        rs_ids = json.loads(task.rule_set_ids_json or "[]")
+        if not isinstance(rs_ids, list) or not rs_ids:
+            rs_ids = [task.rule_set_id]
+    except Exception:
+        rs_ids = [task.rule_set_id]
+
     return {
         "task": {
             "id": task.id,
@@ -687,6 +753,7 @@ def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
             "file_ext": task.file_ext,
             "doc_type": task.doc_type,
             "party_stance": task.party_stance,
+            "rule_set_ids": rs_ids,
             "status": task.status,
             "used_demo_mode": task.used_demo_mode,
             "has_tracked_changes": task.has_tracked_changes,
@@ -721,10 +788,14 @@ def review_finding(
     task_id: str,
     finding_id: str,
     body: FindingReviewUpdate,
-    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = _get_current_user(db, x_user)
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
+
     finding = (
         db.query(AuditFinding)
         .filter(AuditFinding.id == finding_id, AuditFinding.task_id == task_id)
@@ -740,9 +811,14 @@ def review_finding(
         finding.human_override_status = None
     finding.human_notes = body.human_notes
 
-    # Close the continuous-improvement feedback loop!
+    # Close the continuous-improvement feedback loop (requires tasks:review or kb:write)
     saved_exception = False
-    if body.human_review_status == "FALSE_POSITIVE" and body.save_as_exception and finding.rule_id:
+    if (
+        body.human_review_status == "FALSE_POSITIVE"
+        and body.save_as_exception
+        and finding.rule_id
+        and (user_has_permission(user, "tasks:review", db) or user_has_permission(user, "kb:write", db))
+    ):
         db.add(
             RuleFeedbackExample(
                 rule_id=finding.rule_id,
@@ -759,8 +835,17 @@ def review_finding(
 
 
 @router.post("/{task_id}/findings/accept-high-confidence")
-def accept_high_confidence_findings(task_id: str, db: Session = Depends(get_db)):
+def accept_high_confidence_findings(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """One-click accept all pending high-confidence (>=85%) actionable findings."""
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
+
     findings = (
         db.query(AuditFinding)
         .filter(
@@ -778,10 +863,15 @@ def accept_high_confidence_findings(task_id: str, db: Session = Depends(get_db))
 
 
 @router.get("/{task_id}/export/report-html")
-def download_printable_html_report(task_id: str, db: Session = Depends(get_db)):
+def download_printable_html_report(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
     html_str = export_printable_html_report(task, findings, mapping)
@@ -789,10 +879,15 @@ def download_printable_html_report(task_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{task_id}/export/findings-csv")
-def download_findings_csv(task_id: str, db: Session = Depends(get_db)):
+def download_findings_csv(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
     csv_bytes = export_findings_csv(task, findings, mapping)
@@ -806,10 +901,15 @@ def download_findings_csv(task_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{task_id}/export/annotated-docx")
-def download_annotated_docx(task_id: str, db: Session = Depends(get_db)):
+def download_annotated_docx(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
     if task.file_ext != ".docx":
         raise HTTPException(status_code=400, detail="仅 .docx 原文档支持原生批注回写，请使用汇总报告导出")
 
@@ -831,10 +931,15 @@ def download_annotated_docx(task_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{task_id}/export/report-docx")
-def download_summary_report(task_id: str, db: Session = Depends(get_db)):
+def download_summary_report(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     task = db.get(AuditTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
 
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()

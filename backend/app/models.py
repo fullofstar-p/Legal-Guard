@@ -24,15 +24,64 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class Department(Base):
+    __tablename__ = "departments"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    code = Column(String(40), unique=True, nullable=False, index=True)
+    name = Column(String(100), unique=True, nullable=False)
+    parent_id = Column(String(36), ForeignKey("departments.id", ondelete="SET NULL"), nullable=True, index=True)
+    manager_name = Column(String(80), default="")
+    description = Column(Text, default="")
+    sort_order = Column(Integer, nullable=False, default=0)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
+class Role(Base):
+    __tablename__ = "roles"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    code = Column(String(40), unique=True, nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    description = Column(Text, default="")
+    permissions_json = Column(Text, nullable=False, default="[]")
+    data_scope = Column(String(20), nullable=False, default="OWN")  # ALL | DEPARTMENT | OWN
+    is_system = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
 class User(Base):
     __tablename__ = "users"
 
     id = Column(String(36), primary_key=True, default=_uuid)
     username = Column(String(64), unique=True, nullable=False, index=True)
     display_name = Column(String(100), nullable=False)
-    role = Column(String(20), nullable=False, default="LEGAL")  # ADMIN | LEGAL | BUSINESS
+    role = Column(String(40), nullable=False, default="LEGAL")  # References Role.code
     department = Column(String(100), nullable=False, default="法务合规部")
+    department_id = Column(String(36), ForeignKey("departments.id", ondelete="SET NULL"), nullable=True, index=True)
+    password_hash = Column(String(255), nullable=False, default="")
+    is_active = Column(Boolean, nullable=False, default=True)
+    must_change_password = Column(Boolean, nullable=False, default=False)
+    token_version = Column(Integer, nullable=False, default=1)
+    failed_login_attempts = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime(timezone=True), nullable=True)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
+class SecurityAuditLog(Base):
+    __tablename__ = "security_audit_logs"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    actor_username = Column(String(64), nullable=False, index=True)
+    actor_role = Column(String(20), nullable=False, default="")
+    action = Column(String(64), nullable=False, index=True)
+    target = Column(String(160), default="")
+    detail = Column(Text, default="")
+    ip_address = Column(String(64), default="")
+    success = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
 class RuleSet(Base):
@@ -67,6 +116,10 @@ class ComplianceRule(Base):
     keywords_json = Column(Text, default="[]")  # JSON list of retrieval keywords
     threshold_config_json = Column(Text, default="{}")  # Optional structured threshold hint
     source_chunk_ids_json = Column(Text, default="[]")  # Linked KBChunk IDs
+    legal_source = Column(Text, default="")  # 义务溯源 / 法规制度依据
+    source_type = Column(String(80), default="")  # 溯源类型（外部法规/内部制度等）
+    owner_department = Column(String(100), default="")  # 归口部门
+    embedding_json = Column(Text, default="[]")  # Real semantic embedding vector for large-scale rule routing
     status = Column(String(20), nullable=False, default="PUBLISHED")  # DRAFT | PUBLISHED
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
@@ -136,6 +189,7 @@ class AuditTask(Base):
     id = Column(String(36), primary_key=True, default=_uuid)
     user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
     rule_set_id = Column(String(36), ForeignKey("rule_sets.id"), nullable=False)
+    rule_set_ids_json = Column(Text, default="[]")  # Supports multi-domain audit across multiple RuleSets
     file_name = Column(String(255), nullable=False)
     file_ext = Column(String(20), nullable=False)
     file_path = Column(String(500), nullable=False)
@@ -236,6 +290,7 @@ class AuditFinding(Base):
     verifier_verdict = Column(String(30), default="SKIPPED")  # AGREED | PARTIAL | OVERTURNED | SKIPPED
     verifier_notes = Column(Text, default="")
     source_citation = Column(Text, default="")
+    owner_department = Column(String(100), default="")
     human_review_status = Column(String(20), nullable=False, default="PENDING")
     # PENDING | ACCEPTED | OVERRIDDEN | FALSE_POSITIVE
     human_override_status = Column(String(20), nullable=True)

@@ -10,12 +10,14 @@ import {
   Download,
   Edit3,
   Eye,
+  FileSpreadsheet,
   FileUp,
   FolderPlus,
   Layers,
   Link2,
   Loader2,
   Plus,
+  RefreshCw,
   Save,
   Search,
   Sparkles,
@@ -26,7 +28,14 @@ import {
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import { Pagination } from '../components/Pagination';
-import type { ComplianceRule, KBChunkDetail, KBDocumentItem, RuleSet, UserInfo } from '../types';
+import type {
+  ComplianceRule,
+  KBChunkDetail,
+  KBDocumentItem,
+  RuleSet,
+  UserInfo,
+  XlsxPreviewResponse,
+} from '../types';
 
 interface KnowledgeBasePageProps {
   ruleSets: RuleSet[];
@@ -132,8 +141,25 @@ export function KnowledgeBasePage({
     default_severity: 'HIGH',
     standard_desc: '',
     redline_desc: '',
+    legal_source: '',
+    source_type: '',
+    owner_department: '',
     keywords: '',
   });
+
+  // Multi-Sheet Excel (.xlsx) Compliance Library Import Wizard state
+  const [xlsxLoading, setXlsxLoading] = useState(false);
+  const [xlsxPreview, setXlsxPreview] = useState<XlsxPreviewResponse | null>(null);
+  const [xlsxSelectedSheets, setXlsxSelectedSheets] = useState<string[]>([]);
+  const [xlsxActiveSheet, setXlsxActiveSheet] = useState<string>('');
+  const [xlsxMode, setXlsxMode] = useState<'PER_SHEET' | 'MERGE'>('PER_SHEET');
+  const [xlsxTargetSetId, setXlsxTargetSetId] = useState<string>('');
+  const [xlsxDocType, setXlsxDocType] = useState<string>('PURCHASE');
+  const [xlsxPartyStance, setXlsxPartyStance] = useState<string>('NEUTRAL');
+  const [xlsxMapping, setXlsxMapping] = useState<Record<string, number | null>>({});
+  const [xlsxAlsoRag, setXlsxAlsoRag] = useState<boolean>(true);
+  const [xlsxCommitting, setXlsxCommitting] = useState<boolean>(false);
+  const [reindexingKB, setReindexingKB] = useState<boolean>(false);
 
   // Create Rule Set Modal
   const [showRuleSetModal, setShowRuleSetModal] = useState(false);
@@ -151,7 +177,9 @@ export function KnowledgeBasePage({
   const [extractMaxRules, setExtractMaxRules] = useState<number>(12);
   const [extracting, setExtracting] = useState(false);
 
-  const canEdit = currentUser?.role !== 'BUSINESS';
+  const canEdit =
+    currentUser?.role === 'ADMIN' ||
+    Boolean(currentUser?.permissions?.includes('kb:write'));
 
   useEffect(() => {
     if (ruleSets.length > 0 && !selectedSetId) {
@@ -333,6 +361,9 @@ export function KnowledgeBasePage({
       default_severity: 'HIGH',
       standard_desc: '',
       redline_desc: '',
+      legal_source: '',
+      source_type: '',
+      owner_department: '',
       keywords: '',
     });
     setShowRuleModal(true);
@@ -348,6 +379,9 @@ export function KnowledgeBasePage({
       default_severity: r.default_severity,
       standard_desc: r.standard_desc,
       redline_desc: r.redline_desc,
+      legal_source: r.legal_source || '',
+      source_type: r.source_type || '',
+      owner_department: r.owner_department || '',
       keywords: (r.keywords || []).join(', '),
     });
     setShowRuleModal(true);
@@ -628,6 +662,86 @@ export function KnowledgeBasePage({
     }
   };
 
+  const handleSelectXlsxFile = async (file: File) => {
+    setXlsxLoading(true);
+    try {
+      const prev = await api.previewXlsxImport(file);
+      setXlsxPreview(prev);
+      setXlsxSelectedSheets(prev.sheets.map((s) => s.name));
+      setXlsxActiveSheet(prev.sheets[0]?.name || '');
+      setXlsxMapping(prev.suggested_mapping || {});
+      setXlsxMode(prev.sheet_count > 1 ? 'PER_SHEET' : 'PER_SHEET');
+      setXlsxTargetSetId(selectedSetId || ruleSets[0]?.id || '');
+      setXlsxAlsoRag(true);
+      notify(
+        'info',
+        `已解析 Excel 工作簿（${prev.sheet_count} 个 Sheet · 共 ${prev.total_rows} 行）`,
+        '请核对自动识别的字段映射并确认导入'
+      );
+    } catch (err) {
+      notify('error', 'Excel 合规库解析失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setXlsxLoading(false);
+    }
+  };
+
+  const handleCommitXlsxImport = async () => {
+    if (!xlsxPreview) return;
+    if (xlsxSelectedSheets.length === 0) {
+      notify('warning', '请至少勾选一个要导入的 Sheet');
+      return;
+    }
+    setXlsxCommitting(true);
+    try {
+      const res = await api.commitXlsxImport({
+        temp_file_id: xlsxPreview.temp_file_id,
+        mode: xlsxMode,
+        selected_sheets: xlsxSelectedSheets,
+        target_rule_set_id: xlsxMode === 'MERGE' ? xlsxTargetSetId : null,
+        doc_type: xlsxDocType,
+        party_stance: xlsxPartyStance,
+        column_mapping: xlsxMapping,
+        also_index_to_rag: xlsxAlsoRag,
+      });
+      setXlsxPreview(null);
+      onRuleSetsChanged();
+      if (res.created_rule_sets.length > 0) {
+        setSelectedSetId(res.created_rule_sets[0].id);
+        setRulePage(1);
+      }
+      await loadRules();
+      if (xlsxAlsoRag) {
+        await loadKBDocs();
+      }
+      notify(
+        'success',
+        `Excel 合规库导入完成：新增 ${res.imported_rules} 条合规义务`,
+        `创建 ${res.created_rule_sets.length} 个业务领域规则集，写入 ${res.created_kb_chunks} 个向量切片（引擎：${res.embedding_provider}）`
+      );
+    } catch (err) {
+      notify('error', 'Excel 合规库导入失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setXlsxCommitting(false);
+    }
+  };
+
+  const handleReindexKB = async () => {
+    setReindexingKB(true);
+    try {
+      const res = await api.reindexEmbeddings();
+      await loadKBDocs();
+      notify(
+        'success',
+        `全库向量索引重建完成（${res.dim} 维）`,
+        `已使用 ${res.model} 重算 ${res.reindexed_chunks} 个切片和 ${res.reindexed_rules} 条规则`
+      );
+    } catch (err) {
+      notify('error', '重建全库向量失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setReindexingKB(false);
+    }
+  };
+
   const handleUploadPolicy = async (file: File) => {
     setUploadingKB(true);
     try {
@@ -713,7 +827,7 @@ export function KnowledgeBasePage({
 
       {!canEdit && (
         <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">
-          当前角色为「业务经办人」，仅可只读浏览合规规则集。如需维护规则或上传制度文档，请在左下角切换为法务审核员或系统管理员。
+          当前账号角色为「业务经办人」（只读权限），仅可浏览合规规则集与制度库。如需维护规则或上传制度文档，请联系法务审核员或系统管理员。
         </div>
       )}
 
@@ -816,6 +930,26 @@ export function KnowledgeBasePage({
                     导出 CSV
                   </a>
                 )}
+                {canEdit && (
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold cursor-pointer">
+                    {xlsxLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                    )}
+                    {xlsxLoading ? '解析 Excel...' : '导入 Excel 合规库 (.xlsx)'}
+                    <input
+                      type="file"
+                      accept=".xlsx"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleSelectXlsxFile(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                )}
                 {canEdit && selectedSetId && (
                   <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium cursor-pointer">
                     <FileUp className="w-3.5 h-3.5" />
@@ -912,8 +1046,14 @@ export function KnowledgeBasePage({
                         </td>
                         <td className="py-3 px-4">
                           <div className="font-semibold text-slate-900">{r.title}</div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">
-                            {r.category} · 绑定法条 {r.source_chunk_count} · 例外案例 {r.exception_count}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 mt-0.5">
+                            <span>{r.category}</span>
+                            {r.owner_department && (
+                              <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
+                                归口：{r.owner_department}
+                              </span>
+                            )}
+                            <span>· 绑定法条 {r.source_chunk_count} · 例外 {r.exception_count}</span>
                           </div>
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
@@ -939,6 +1079,12 @@ export function KnowledgeBasePage({
                           <div className="text-rose-600/90 text-[11px] mt-0.5 line-clamp-1">
                             红线：{r.redline_desc}
                           </div>
+                          {r.legal_source && (
+                            <div className="text-slate-400 text-[10px] mt-0.5 line-clamp-1" title={r.legal_source}>
+                              溯源：{r.source_type ? `[${r.source_type}] ` : ''}
+                              {r.legal_source}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
                           <button
@@ -1090,6 +1236,22 @@ export function KnowledgeBasePage({
                   )}
 
                   {canEdit && (
+                    <button
+                      disabled={reindexingKB}
+                      onClick={handleReindexKB}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 text-xs font-medium shrink-0"
+                      title="使用当前配置的语义向量引擎（如 Ollama bge-m3）重新计算全部切片与规则向量"
+                    >
+                      {reindexingKB ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      {reindexingKB ? '重建向量中...' : '重建全库向量'}
+                    </button>
+                  )}
+
+                  {canEdit && (
                     <label className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium cursor-pointer shrink-0">
                       {uploadingKB ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1099,7 +1261,7 @@ export function KnowledgeBasePage({
                       {uploadingKB ? '向量化中...' : '上传制度文档'}
                       <input
                         type="file"
-                        accept=".docx,.pptx,.pdf,.txt,.md"
+                        accept=".docx,.pptx,.xlsx,.pdf,.txt,.md"
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
@@ -1889,7 +2051,7 @@ export function KnowledgeBasePage({
                 </select>
               </div>
               <div className="col-span-2">
-                <label className="block text-slate-600 mb-1">合规标准描述</label>
+                <label className="block text-slate-600 mb-1">合规标准 / 合规义务描述</label>
                 <textarea
                   rows={2}
                   value={ruleForm.standard_desc}
@@ -1898,12 +2060,39 @@ export function KnowledgeBasePage({
                 />
               </div>
               <div className="col-span-2">
-                <label className="block text-slate-600 mb-1">不合规红线条件</label>
+                <label className="block text-slate-600 mb-1">不合规红线 / 合规风险</label>
                 <textarea
                   rows={2}
                   value={ruleForm.redline_desc}
                   onChange={(e) => setRuleForm({ ...ruleForm, redline_desc: e.target.value })}
                   className="w-full rounded-lg border border-slate-300 p-2"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">归口部门</label>
+                <input
+                  value={ruleForm.owner_department}
+                  onChange={(e) => setRuleForm({ ...ruleForm, owner_department: e.target.value })}
+                  placeholder="例如：法务合规部 / 信息安全部"
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">溯源类型</label>
+                <input
+                  value={ruleForm.source_type}
+                  onChange={(e) => setRuleForm({ ...ruleForm, source_type: e.target.value })}
+                  placeholder="例如：法律法规 / 国家标准 / 内部制度"
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="block text-slate-600 mb-1">义务溯源（依据法条/制度文号）</label>
+                <input
+                  value={ruleForm.legal_source}
+                  onChange={(e) => setRuleForm({ ...ruleForm, legal_source: e.target.value })}
+                  placeholder="例如：《中华人民共和国数据安全法》第27条"
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
                 />
               </div>
               <div className="col-span-2">
@@ -2010,6 +2199,325 @@ export function KnowledgeBasePage({
           </div>
         </div>
       )}
+
+      {/* Multi-Sheet Excel (.xlsx) Compliance Library Import Wizard Modal */}
+      {xlsxPreview && (() => {
+        const activeSheetObj =
+          xlsxPreview.sheets.find((s) => s.name === xlsxActiveSheet) || xlsxPreview.sheets[0];
+        const fieldDefs: Array<{ key: string; label: string; required?: boolean }> = [
+          { key: 'rule_code', label: '风险编号' },
+          { key: 'domain', label: '业务领域' },
+          { key: 'category', label: '业务类别' },
+          { key: 'standard_desc', label: '合规义务', required: true },
+          { key: 'redline_desc', label: '合规风险' },
+          { key: 'default_severity', label: '风险等级' },
+          { key: 'legal_source', label: '义务溯源' },
+          { key: 'source_type', label: '溯源类型' },
+          { key: 'owner_department', label: '归口部门' },
+        ];
+        const allSheetsChecked =
+          xlsxPreview.sheets.length > 0 &&
+          xlsxPreview.sheets.every((s) => xlsxSelectedSheets.includes(s.name));
+        const selectedRowTotal = xlsxPreview.sheets
+          .filter((s) => xlsxSelectedSheets.includes(s.name))
+          .reduce((acc, s) => acc + s.row_count, 0);
+
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-5xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+              {/* Header */}
+              <div className="px-6 py-4 border-b border-slate-200 bg-emerald-50/60 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <FileSpreadsheet className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-slate-900 truncate">
+                      导入多 Sheet Excel 合规库向导 · {xlsxPreview.file_name}
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      共识别 <strong>{xlsxPreview.sheet_count}</strong> 个工作表、合计{' '}
+                      <strong>{xlsxPreview.total_rows}</strong> 条记录（已自动展开纵向合并单元格并智能映射表头列）
+                    </p>
+                  </div>
+                </div>
+                <button
+                  disabled={xlsxCommitting}
+                  onClick={() => setXlsxPreview(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="flex-1 min-h-0 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* Left: Sheet Multi-Selector */}
+                <div className="lg:col-span-4 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-800">
+                      1. 勾选需要导入的 Sheet（{xlsxSelectedSheets.length}/{xlsxPreview.sheet_count}）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setXlsxSelectedSheets(
+                          allSheetsChecked ? [] : xlsxPreview.sheets.map((s) => s.name)
+                        )
+                      }
+                      className="text-[11px] text-blue-600 hover:underline font-medium"
+                    >
+                      {allSheetsChecked ? '全不选' : '全选'}
+                    </button>
+                  </div>
+
+                  <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-[380px] overflow-y-auto bg-slate-50/40">
+                    {xlsxPreview.sheets.map((sh) => {
+                      const isChecked = xlsxSelectedSheets.includes(sh.name);
+                      const isInspecting = activeSheetObj?.name === sh.name;
+                      return (
+                        <div
+                          key={sh.name}
+                          onClick={() => setXlsxActiveSheet(sh.name)}
+                          className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs transition-colors ${
+                            isInspecting ? 'bg-blue-50/90' : 'hover:bg-white'
+                          }`}
+                        >
+                          <label
+                            className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() =>
+                                setXlsxSelectedSheets((prev) =>
+                                  prev.includes(sh.name)
+                                    ? prev.filter((x) => x !== sh.name)
+                                    : [...prev, sh.name]
+                                )
+                              }
+                              className="rounded border-slate-300 text-emerald-600 shrink-0"
+                            />
+                            <span className="font-medium text-slate-800 truncate" title={sh.name}>
+                              {sh.name}
+                            </span>
+                          </label>
+                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 shrink-0 font-mono">
+                            {sh.row_count} 行
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    点击左侧任意工作表名称，可在右侧预览该表前 3 行数据与识别结果。
+                  </p>
+                </div>
+
+                {/* Right: Import Mode + Column Mapping + 3-Row Preview */}
+                <div className="lg:col-span-8 space-y-4">
+                  {/* Import Strategy */}
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                    <div className="text-xs font-bold text-slate-800">2. 导入组织方式与业务属性</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setXlsxMode('PER_SHEET')}
+                        className={`p-2.5 rounded-lg border text-left transition-all ${
+                          xlsxMode === 'PER_SHEET'
+                            ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-200 text-emerald-950'
+                            : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="font-semibold">每个 Sheet 自动建独立规则集（推荐）</div>
+                        <div className="text-[11px] opacity-80 mt-0.5">
+                          按 14 个业务领域分表治理，审查合同时按需多选领域
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setXlsxMode('MERGE')}
+                        className={`p-2.5 rounded-lg border text-left transition-all ${
+                          xlsxMode === 'MERGE'
+                            ? 'bg-blue-50 border-blue-500 ring-1 ring-blue-200 text-blue-950'
+                            : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="font-semibold">合并导入到单个既有规则集</div>
+                        <div className="text-[11px] opacity-80 mt-0.5">
+                          把选中的所有 Sheet 统一归并至指定规则集下
+                        </div>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                      {xlsxMode === 'MERGE' && (
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] text-slate-600 mb-1">目标规则集</label>
+                          <select
+                            value={xlsxTargetSetId}
+                            onChange={(e) => setXlsxTargetSetId(e.target.value)}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                          >
+                            {ruleSets.map((rs) => (
+                              <option key={rs.id} value={rs.id}>
+                                {rs.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] text-slate-600 mb-1">适用文档类型</label>
+                        <select
+                          value={xlsxDocType}
+                          onChange={(e) => setXlsxDocType(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                        >
+                          <option value="PURCHASE">采购合同</option>
+                          <option value="SALES">销售合同</option>
+                          <option value="PROPOSAL">技术/业务方案</option>
+                          <option value="BIDDING">招投标方案</option>
+                          <option value="NDA">保密协议</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-600 mb-1">默认审查立场</label>
+                        <select
+                          value={xlsxPartyStance}
+                          onChange={(e) => setXlsxPartyStance(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                        >
+                          <option value="NEUTRAL">通用合规（中立）</option>
+                          <option value="PARTY_A">我方甲方</option>
+                          <option value="PARTY_B">我方乙方</option>
+                        </select>
+                      </div>
+                      <div className="flex items-end pb-1">
+                        <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={xlsxAlsoRag}
+                            onChange={(e) => setXlsxAlsoRag(e.target.checked)}
+                            className="rounded border-slate-300 text-emerald-600"
+                          />
+                          同步写入 RAG 向量库
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Column Auto-Mapping */}
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold text-slate-800">
+                      3. 表头字段自动映射（已适配 10 列企业合规库格式，可微调）
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                      {fieldDefs.map((fd) => (
+                        <div key={fd.key} className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                            {fd.label} {fd.required && <span className="text-rose-600">*</span>}
+                          </label>
+                          <select
+                            value={xlsxMapping[fd.key] ?? ''}
+                            onChange={(e) =>
+                              setXlsxMapping((prev) => ({
+                                ...prev,
+                                [fd.key]: e.target.value === '' ? null : Number(e.target.value),
+                              }))
+                            }
+                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                          >
+                            <option value="">（不映射/自动）</option>
+                            {(xlsxPreview.default_headers || []).map((h, idx) => (
+                              <option key={idx} value={idx}>
+                                列{idx + 1}: {h || '(空表头)'}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Preview Table of Active Sheet */}
+                  {activeSheetObj && (
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-bold text-slate-800">
+                        4. 数据预览：「{activeSheetObj.name}」（前 {activeSheetObj.preview_rows.length} 行 / 共{' '}
+                        {activeSheetObj.row_count} 行）
+                      </div>
+                      <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-44">
+                        <table className="w-full text-left border-collapse text-[11px]">
+                          <thead>
+                            <tr className="bg-slate-100 border-b border-slate-200 text-slate-600">
+                              {activeSheetObj.headers.map((h, i) => (
+                                <th key={i} className="py-1.5 px-2.5 font-semibold whitespace-nowrap">
+                                  {h || `列${i + 1}`}
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {activeSheetObj.preview_rows.map((row, rIdx) => (
+                              <tr key={rIdx} className="hover:bg-slate-50">
+                                {activeSheetObj.headers.map((_, cIdx) => (
+                                  <td
+                                    key={cIdx}
+                                    className="py-1.5 px-2.5 text-slate-700 max-w-[180px] truncate"
+                                    title={row[cIdx] || ''}
+                                  >
+                                    {row[cIdx] || '—'}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Footer */}
+              <div className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <span className="text-xs text-slate-600">
+                  预计导入 <strong>{xlsxSelectedSheets.length}</strong> 个 Sheet · 约{' '}
+                  <strong>{selectedRowTotal}</strong> 条合规义务（将自动按当前向量引擎计算语义向量）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    disabled={xlsxCommitting}
+                    onClick={() => setXlsxPreview(null)}
+                    className="px-4 py-2 rounded-lg text-xs text-slate-600 hover:bg-slate-200/70"
+                  >
+                    取消
+                  </button>
+                  <button
+                    disabled={xlsxCommitting || xlsxSelectedSheets.length === 0}
+                    onClick={handleCommitXlsxImport}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold shadow-sm"
+                  >
+                    {xlsxCommitting ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        正在导入并计算语义向量...
+                      </>
+                    ) : (
+                      <>
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        开始导入并向量化
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Create Rule Set Modal */}
       {showRuleSetModal && (

@@ -11,6 +11,12 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     app_secret_key: str = "legalguard-dev-secret-key-please-change-in-production"
+    auth_token_expire_minutes: int = 480
+    auth_cookie_name: str = "lg_access_token"
+    auth_cookie_secure: bool = False
+    auth_max_failed_attempts: int = 5
+    auth_lockout_minutes: int = 15
+    cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
     database_url: str = "sqlite:///./data/legalguard.db"
     data_dir: str = "./data"
     file_retention_days: int = 7

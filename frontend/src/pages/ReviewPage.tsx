@@ -833,6 +833,11 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
                             {sev.label}
                           </span>
                         )}
+                        {f.owner_department && (
+                          <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
+                            归口：{f.owner_department}
+                          </span>
+                        )}
                         {f.engine_source === 'RAG_SCAN' && (
                           <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
                             <Sparkles className="w-3 h-3" />
@@ -952,8 +957,8 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
 
                     {/* Source Citation & Reviewer Action Bar */}
                     <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] text-slate-400 truncate max-w-[260px]" title={f.source_citation}>
-                        依据：{f.source_citation || f.rule_code}
+                      <span className="text-[11px] text-slate-500 max-w-[340px] truncate" title={f.source_citation}>
+                        溯源：{f.source_citation || f.rule_code}
                       </span>
 
                       <div

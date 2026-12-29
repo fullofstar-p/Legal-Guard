@@ -57,9 +57,17 @@ def export_annotated_docx(
         lines = [
             f"【{_STATUS_LABEL.get(eff_status, eff_status)} | {_SEV_LABEL.get(finding.severity, finding.severity)} | 置信度 {conf_pct}%】",
             f"规则：{finding.rule_code} {finding.rule_title}",
-            f"风险分析：{restored_analysis}",
-            f"修改建议：{restored_suggestion}",
         ]
+        if finding.owner_department:
+            lines.append(f"归口部门：{finding.owner_department}")
+        if finding.source_citation:
+            lines.append(f"义务溯源：{finding.source_citation}")
+        lines.extend(
+            [
+                f"风险分析：{restored_analysis}",
+                f"修改建议：{restored_suggestion}",
+            ]
+        )
         if restored_verifier:
             lines.append(f"二次复核：{restored_verifier}")
 
@@ -150,6 +158,10 @@ def export_summary_report_docx(
                 )
             )
             elements.append(("kv", ("置信度依据：", tags or "多维综合评定")))
+            if f.owner_department:
+                elements.append(("kv", ("归口部门：", f.owner_department)))
+            if f.source_citation:
+                elements.append(("kv", ("义务溯源：", f.source_citation)))
             if f.quoted_text:
                 elements.append(("kv", ("合同原文摘录：", restore_text(f.quoted_text, mapping))))
             elements.append(("kv", ("合规风险分析：", restore_text(f.analysis, mapping))))
@@ -167,12 +179,13 @@ def export_summary_report_docx(
     if not compliant_items:
         elements.append(("p", "无。"))
     else:
-        rows = [["规则编号", "审查项", "置信度", "核查说明"]]
+        rows = [["规则编号", "审查项", "归口部门", "置信度", "核查说明"]]
         for f in compliant_items:
             rows.append(
                 [
                     f.rule_code,
                     f.rule_title,
+                    f.owner_department or "-",
                     f"{int(round(f.confidence_score * 100))}%",
                     restore_text(f.analysis, mapping),
                 ]
@@ -194,6 +207,8 @@ def export_findings_csv(
         [
             "规则编号",
             "审查项",
+            "归口部门",
+            "义务溯源",
             "引擎来源",
             "最终结论",
             "风险等级",
@@ -230,6 +245,8 @@ def export_findings_csv(
             [
                 f.rule_code,
                 f.rule_title,
+                f.owner_department or "",
+                f.source_citation or "",
                 "Checklist" if f.engine_source == "CHECKLIST" else "RAG兜底",
                 _STATUS_LABEL.get(eff_st, eff_st),
                 _SEV_LABEL.get(f.severity, f.severity),
@@ -303,6 +320,17 @@ def export_printable_html_report(
         if f.verifier_notes:
             verifier_html = f'<div class="field verifier"><span class="label">二次复核（{esc(f.verifier_verdict)}）：</span>{esc(restore_text(f.verifier_notes, mapping))}</div>'
 
+        dept_badge = (
+            f'<span class="badge" style="background:#e0e7ff;color:#3730a3;">归口：{esc(f.owner_department)}</span>'
+            if f.owner_department
+            else ""
+        )
+        source_html = (
+            f'<div class="field"><span class="label">义务溯源：</span>{esc(f.source_citation)}</div>'
+            if f.source_citation
+            else ""
+        )
+
         risk_cards_html.append(
             f"""
             <div class="finding-card">
@@ -310,11 +338,13 @@ def export_printable_html_report(
                 <div>
                   <span class="badge {badge_cls}">{esc(_STATUS_LABEL.get(st, st))}</span>
                   <span class="badge badge-dark">{esc(_SEV_LABEL.get(f.severity, f.severity))}</span>
+                  {dept_badge}
                   <strong>{idx}. {esc(f.rule_code)} {esc(f.rule_title)}</strong>
                 </div>
                 <span class="conf">置信度 {conf_pct}%</span>
               </div>
               <div class="tags">置信度依据：{esc(tags or '多维综合评定')}</div>
+              {source_html}
               {quote_html}
               <div class="field"><span class="label">风险分析：</span>{esc(restore_text(f.analysis, mapping))}</div>
               <div class="field suggestion"><span class="label">修改建议：</span>{esc(restore_text(f.suggestion, mapping))}</div>

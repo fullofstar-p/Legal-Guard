@@ -1,36 +1,62 @@
 import type {
   ComplianceRule,
   DashboardData,
+  DepartmentItem,
   DesensitizationPreview,
   DetectedEntity,
   KBChunkDetail,
   KBDocumentItem,
+  LoginResponse,
   OutboundLogItem,
   PaginatedResponse,
+  PermissionGroup,
   ReviewWorkspaceData,
+  RoleItem,
   RuleSet,
+  SecurityAuditLogItem,
   SystemSettingsData,
   TaskListItem,
   UserInfo,
+  XlsxPreviewResponse,
 } from '../types';
 
-let currentUsername = 'legal';
+const TOKEN_STORAGE_KEY = 'legalguard_access_token';
+let unauthorizedHandler: (() => void) | null = null;
 
-export function setCurrentUsername(username: string) {
-  currentUsername = username;
+export function getAuthToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
 }
 
-export function getCurrentUsername(): string {
-  return currentUsername;
+export function setAuthToken(token: string | null) {
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
+}
+
+async function request<T>(path: string, init: RequestInit = {}, skipAuthRedirect = false): Promise<T> {
   const headers = new Headers(init.headers || {});
-  headers.set('X-User', currentUsername);
+  const token = getAuthToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
   if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(path, { ...init, headers, credentials: 'include' });
   if (!resp.ok) {
     let msg = `请求失败 (${resp.status})`;
     try {
@@ -39,12 +65,51 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     } catch {
       // ignore
     }
+    if (resp.status === 401 && !skipAuthRedirect) {
+      setAuthToken(null);
+      if (unauthorizedHandler) unauthorizedHandler();
+    }
     throw new Error(msg);
   }
   return resp.json() as Promise<T>;
 }
 
 export const api = {
+  // Authentication & Session
+  login: async (username: string, password: string) => {
+    const res = await request<LoginResponse>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+      true
+    );
+    setAuthToken(res.access_token);
+    return res;
+  },
+  logout: async () => {
+    try {
+      await request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, true);
+    } finally {
+      setAuthToken(null);
+    }
+  },
+  getMe: () => request<UserInfo>('/api/auth/me', {}, true),
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    const res = await request<LoginResponse & { ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    });
+    if (res.access_token) {
+      setAuthToken(res.access_token);
+    }
+    return res;
+  },
+
   // Dashboard & Tasks
   getDashboard: () => request<DashboardData>('/api/tasks/dashboard'),
   listTasks: (params: { page?: number; page_size?: number; keyword?: string; status?: string } = {}) => {
@@ -63,10 +128,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
-  uploadTask: (file: File, ruleSetId: string, amountStrategy: string) => {
+  uploadTask: (file: File, ruleSetIds: string[], amountStrategy: string) => {
     const fd = new FormData();
     fd.append('file', file);
-    fd.append('rule_set_id', ruleSetId);
+    fd.append('rule_set_id', ruleSetIds[0] || '');
+    fd.append('rule_set_ids', JSON.stringify(ruleSetIds));
     fd.append('amount_strategy', amountStrategy);
     return request<{ task_id: string; status: string }>('/api/tasks/upload', {
       method: 'POST',
@@ -174,6 +240,9 @@ export const api = {
       default_severity: string;
       standard_desc: string;
       redline_desc: string;
+      legal_source?: string;
+      source_type?: string;
+      owner_department?: string;
       keywords: string[];
       status: string;
     }
@@ -246,6 +315,44 @@ export const api = {
       { method: 'POST', body: fd }
     );
   },
+  previewXlsxImport: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<XlsxPreviewResponse>('/api/kb/import-xlsx/preview', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+  commitXlsxImport: (payload: {
+    temp_file_id: string;
+    mode: 'PER_SHEET' | 'MERGE';
+    selected_sheets: string[];
+    target_rule_set_id?: string | null;
+    doc_type: string;
+    party_stance: string;
+    column_mapping: Record<string, number | null>;
+    also_index_to_rag: boolean;
+  }) =>
+    request<{
+      imported_rules: number;
+      skipped_rows: number;
+      created_rule_sets: Array<{ id: string; name: string; sheet: string }>;
+      created_kb_chunks: number;
+      embedding_provider: string;
+    }>('/api/kb/import-xlsx/commit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  reindexEmbeddings: () =>
+    request<{
+      reindexed_chunks: number;
+      reindexed_rules: number;
+      provider: string;
+      model: string;
+      dim: number;
+    }>('/api/kb/reindex-embeddings', {
+      method: 'POST',
+    }),
   uploadKBDocument: (file: File, title: string, docType: string) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -296,13 +403,78 @@ export const api = {
       body: JSON.stringify({ ids }),
     }),
 
-  // Governance & Settings
+  // RBAC: Permissions, Roles, Departments, Users
+  getPermissionCatalog: () => request<PermissionGroup[]>('/api/governance/permissions'),
+  listRoles: () => request<RoleItem[]>('/api/governance/roles'),
+  createRole: (payload: {
+    code: string;
+    name: string;
+    description: string;
+    permissions: string[];
+    data_scope: 'ALL' | 'DEPARTMENT' | 'OWN';
+  }) =>
+    request<RoleItem>('/api/governance/roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateRole: (
+    roleId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      permissions?: string[];
+      data_scope?: 'ALL' | 'DEPARTMENT' | 'OWN';
+    }
+  ) =>
+    request<RoleItem>(`/api/governance/roles/${roleId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteRole: (roleId: string) =>
+    request<{ ok: boolean }>(`/api/governance/roles/${roleId}`, { method: 'DELETE' }),
+
+  listDepartments: () => request<DepartmentItem[]>('/api/governance/departments'),
+  createDepartment: (payload: {
+    code: string;
+    name: string;
+    parent_id?: string | null;
+    manager_name?: string;
+    description?: string;
+    sort_order?: number;
+    is_active?: boolean;
+  }) =>
+    request<DepartmentItem>('/api/governance/departments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateDepartment: (
+    deptId: string,
+    payload: {
+      code?: string;
+      name?: string;
+      parent_id?: string | null;
+      manager_name?: string;
+      description?: string;
+      sort_order?: number;
+      is_active?: boolean;
+    }
+  ) =>
+    request<DepartmentItem>(`/api/governance/departments/${deptId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteDepartment: (deptId: string) =>
+    request<{ ok: boolean }>(`/api/governance/departments/${deptId}`, { method: 'DELETE' }),
+
   listUsers: () => request<UserInfo[]>('/api/governance/users'),
   createUser: (payload: {
     username: string;
     display_name: string;
     role: string;
-    department: string;
+    department?: string;
+    department_id?: string | null;
+    password: string;
+    must_change_password?: boolean;
   }) =>
     request<UserInfo>('/api/governance/users', {
       method: 'POST',
@@ -310,14 +482,38 @@ export const api = {
     }),
   updateUser: (
     userId: string,
-    payload: { display_name?: string; role?: string; department?: string }
+    payload: {
+      display_name?: string;
+      role?: string;
+      department?: string;
+      department_id?: string | null;
+      is_active?: boolean;
+    }
   ) =>
-    request<{ ok: boolean }>(`/api/governance/users/${userId}`, {
+    request<{ ok: boolean; user: UserInfo }>(`/api/governance/users/${userId}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  resetUserPassword: (
+    userId: string,
+    payload: { new_password: string; must_change_password?: boolean }
+  ) =>
+    request<{ ok: boolean }>(`/api/governance/users/${userId}/reset-password`, {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   deleteUser: (userId: string) =>
     request<{ ok: boolean }>(`/api/governance/users/${userId}`, { method: 'DELETE' }),
+  listSecurityLogs: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    const qs = sp.toString();
+    return request<PaginatedResponse<SecurityAuditLogItem>>(
+      `/api/governance/security-logs${qs ? `?${qs}` : ''}`
+    );
+  },
   listOutboundLogs: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
     const sp = new URLSearchParams();
     if (params.page) sp.set('page', String(params.page));
@@ -368,6 +564,24 @@ export const api = {
       reply_preview: string;
       error: string;
     }>('/api/governance/settings/test-connection', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testEmbeddingConnection: (payload: {
+    embedding_provider?: string;
+    embedding_base_url?: string;
+    embedding_api_key?: string;
+    embedding_model?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      provider: string;
+      model: string;
+      dim: number;
+      latency_ms: number;
+      error: string;
+      hint?: string;
+    }>('/api/governance/settings/test-embedding', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
