@@ -104,3 +104,23 @@ class SystemSettingsUpdate(BaseModel):
     llm_verifier_model: Optional[str] = None
     llm_fast_model: Optional[str] = None
     file_retention_days: Optional[int] = None
+    auto_purge_enabled: Optional[bool] = None
+
+
+class LLMConnectionTestRequest(BaseModel):
+    llm_api_key: Optional[str] = None
+    llm_base_url: Optional[str] = None
+    llm_main_model: Optional[str] = None
+
+
+class UserCreateRequest(BaseModel):
+    username: str
+    display_name: str
+    role: str = "BUSINESS"  # ADMIN | LEGAL | BUSINESS
+    department: str = "业务部门"
+
+
+class UserUpdateRequest(BaseModel):
+    display_name: Optional[str] = None
+    role: Optional[str] = None
+    department: Optional[str] = None

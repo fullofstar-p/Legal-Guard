@@ -1,12 +1,16 @@
 from collections import Counter
+import csv
+import io
 import json
 import math
 from pathlib import Path
 import shutil
 from typing import Optional
+from urllib.parse import quote
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -459,6 +463,139 @@ def batch_publish_rules(
     return {"published_count": len(drafts)}
 
 
+@router.get("/rule-sets/{rule_set_id}/export-csv")
+def export_rule_set_csv(rule_set_id: str, db: Session = Depends(get_db)):
+    rs = db.get(RuleSet, rule_set_id)
+    if not rs:
+        raise HTTPException(status_code=404, detail="规则集不存在")
+    rules = (
+        db.query(ComplianceRule)
+        .filter(ComplianceRule.rule_set_id == rule_set_id)
+        .order_by(ComplianceRule.rule_code.asc())
+        .all()
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "规则编号",
+            "规则标题",
+            "规则分类",
+            "检查类型(THRESHOLD_CHECK/MANDATORY_PRESENCE/SEMANTIC_RISK)",
+            "风险等级(HIGH/MEDIUM/LOW)",
+            "合规标准描述",
+            "不合规红线条件",
+            "检索关键词(逗号分隔)",
+            "状态(PUBLISHED/DRAFT)",
+        ]
+    )
+    for r in rules:
+        try:
+            kws = ",".join(json.loads(r.keywords_json or "[]"))
+        except Exception:
+            kws = ""
+        writer.writerow(
+            [
+                r.rule_code,
+                r.title,
+                r.category,
+                r.check_type,
+                r.default_severity,
+                r.standard_desc,
+                r.redline_desc,
+                kws,
+                r.status,
+            ]
+        )
+    encoded = quote(f"{rs.name}_{rs.version}_规则清单.csv")
+    return Response(
+        content=("\ufeff" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )
+
+
+@router.post("/rule-sets/{rule_set_id}/import-csv")
+async def import_rule_set_csv(
+    rule_set_id: str,
+    file: UploadFile = File(...),
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    if not db.get(RuleSet, rule_set_id):
+        raise HTTPException(status_code=404, detail="规则集不存在")
+
+    raw_bytes = await file.read()
+    text = ""
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="CSV 文件为空或编码无法识别（建议使用 UTF-8 或 GBK）")
+
+    reader = csv.reader(io.StringIO(text))
+    rows = list(reader)
+    if len(rows) < 2:
+        raise HTTPException(status_code=400, detail="CSV 至少需要包含表头和 1 条规则记录")
+
+    existing_codes = {
+        r.rule_code.strip()
+        for r in db.query(ComplianceRule).filter(ComplianceRule.rule_set_id == rule_set_id).all()
+    }
+    imported = 0
+    skipped = 0
+
+    for row in rows[1:]:
+        if not row or len(row) < 6:
+            skipped += 1
+            continue
+        code = row[0].strip()
+        title = row[1].strip()
+        category = (row[2].strip() if len(row) > 2 else "") or "通用条款"
+        check_type = (row[3].strip().upper() if len(row) > 3 else "") or "SEMANTIC_RISK"
+        if check_type not in {"THRESHOLD_CHECK", "MANDATORY_PRESENCE", "SEMANTIC_RISK"}:
+            check_type = "SEMANTIC_RISK"
+        severity = (row[4].strip().upper() if len(row) > 4 else "") or "MEDIUM"
+        if severity not in {"HIGH", "MEDIUM", "LOW"}:
+            severity = "MEDIUM"
+        standard_desc = row[5].strip()
+        redline_desc = (row[6].strip() if len(row) > 6 else "") or f"未满足「{title}」合规标准"
+        kws_raw = row[7].strip() if len(row) > 7 else ""
+        status = (row[8].strip().upper() if len(row) > 8 else "") or "PUBLISHED"
+        if status not in {"PUBLISHED", "DRAFT"}:
+            status = "PUBLISHED"
+
+        if not code or not title or not standard_desc or code in existing_codes:
+            skipped += 1
+            continue
+
+        kws = [k.strip() for k in kws_raw.replace("，", ",").split(",") if k.strip()]
+        db.add(
+            ComplianceRule(
+                rule_set_id=rule_set_id,
+                rule_code=code,
+                title=title,
+                category=category,
+                check_type=check_type,
+                default_severity=severity,
+                standard_desc=standard_desc,
+                redline_desc=redline_desc,
+                keywords_json=json.dumps(kws, ensure_ascii=False),
+                threshold_config_json="{}",
+                status=status,
+            )
+        )
+        existing_codes.add(code)
+        imported += 1
+
+    db.commit()
+    return {"imported_count": imported, "skipped_count": skipped}
+
+
 @router.post("/documents/{doc_id}/extract-rules")
 def extract_rules_from_document(
     doc_id: str,
@@ -504,8 +641,8 @@ async def upload_kb_document(
     user = _require_editor_role(db, x_user)
     orig_name = file.filename or "policy.docx"
     ext = Path(orig_name).suffix.lower()
-    if ext not in {".docx", ".pdf", ".txt", ".md"}:
-        raise HTTPException(status_code=400, detail=f"暂不支持 {ext} 格式")
+    if ext not in {".docx", ".pptx", ".pdf", ".txt", ".md"}:
+        raise HTTPException(status_code=400, detail=f"暂不支持 {ext} 格式（支持 .docx / .pptx / .pdf / .txt / .md）")
 
     dest = settings.data_path / "uploads" / f"kb_{uuid.uuid4()}{ext}"
     with dest.open("wb") as fp:

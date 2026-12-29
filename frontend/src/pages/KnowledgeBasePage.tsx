@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Download,
   Edit3,
   Eye,
   FileUp,
@@ -610,6 +611,23 @@ export function KnowledgeBasePage({
     }
   };
 
+  const handleImportRulesCSV = async (file: File) => {
+    if (!selectedSetId) return;
+    try {
+      const res = await api.importRuleSetCSV(selectedSetId, file);
+      setRulePage(1);
+      await loadRules();
+      onRuleSetsChanged();
+      notify(
+        'success',
+        `CSV 批量导入完成：新增 ${res.imported_count} 条规则`,
+        res.skipped_count > 0 ? `已跳过 ${res.skipped_count} 条重复或格式不完整的行` : undefined
+      );
+    } catch (err) {
+      notify('error', 'CSV 导入失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const handleUploadPolicy = async (file: File) => {
     setUploadingKB(true);
     try {
@@ -788,6 +806,32 @@ export function KnowledgeBasePage({
                     className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 text-xs w-48 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
+                {selectedSetId && (
+                  <a
+                    href={`/api/kb/rule-sets/${selectedSetId}/export-csv`}
+                    onClick={() => notify('info', '正在导出当前规则集 CSV（可直接用 Excel 编辑后回导）')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    导出 CSV
+                  </a>
+                )}
+                {canEdit && selectedSetId && (
+                  <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium cursor-pointer">
+                    <FileUp className="w-3.5 h-3.5" />
+                    导入 CSV
+                    <input
+                      type="file"
+                      accept=".csv"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleImportRulesCSV(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                )}
                 {canEdit && (ruleSets.find((r) => r.id === selectedSetId)?.draft_count ?? 0) > 0 && (
                   <button
                     onClick={handleBatchPublishDrafts}
@@ -1055,7 +1099,7 @@ export function KnowledgeBasePage({
                       {uploadingKB ? '向量化中...' : '上传制度文档'}
                       <input
                         type="file"
-                        accept=".docx,.pdf,.txt,.md"
+                        accept=".docx,.pptx,.pdf,.txt,.md"
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];

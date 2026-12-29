@@ -287,3 +287,99 @@ def test_p0_policy_rule_extraction_batch_publish_and_re_audit():
         bd_tasks = client.post("/api/tasks/batch-delete", json={"ids": [completed_task["id"]]})
         assert bd_tasks.status_code == 200
         assert bd_tasks.json()["deleted_count"] == 1
+
+
+def test_phase2_pptx_exports_csv_import_and_rbac_governance():
+    with TestClient(app) as client:
+        # 1. End-to-end PPTX slide deck sample audit
+        create_res = client.post(
+            "/api/tasks/from-sample",
+            json={"sample_key": "bidding_pptx", "amount_strategy": "RANGE"},
+        )
+        assert create_res.status_code == 200
+        task_id = create_res.json()["task_id"]
+
+        des = client.get(f"/api/tasks/{task_id}/desensitization").json()
+        assert any(b["block_type"] == "table" for b in des["blocks"])
+        assert any("AGPL-3.0" in b["raw_text"] for b in des["blocks"])
+
+        assert client.post(f"/api/tasks/{task_id}/confirm-and-audit").status_code == 200
+        rev = client.get(f"/api/tasks/{task_id}/review").json()
+        assert rev["task"]["status"] == "COMPLETED"
+        assert rev["counts"]["non_compliant"] >= 2
+
+        # 2. One-click accept high-confidence + HTML-to-PDF report + Excel CSV ledger
+        acc = client.post(f"/api/tasks/{task_id}/findings/accept-high-confidence")
+        assert acc.status_code == 200
+        assert acc.json()["accepted_count"] >= 1
+
+        html_rep = client.get(f"/api/tasks/{task_id}/export/report-html")
+        assert html_rep.status_code == 200
+        assert "打印 / 另存为 PDF" in html_rep.text
+        assert "AGPL-3.0" in html_rep.text
+        assert "智慧云底座招投标演示方案_样本.pptx" in html_rep.text
+
+        csv_rep = client.get(f"/api/tasks/{task_id}/export/findings-csv")
+        assert csv_rep.status_code == 200
+        assert csv_rep.content.startswith(b"\xef\xbb\xbf")
+        assert "规则编号" in csv_rep.content.decode("utf-8-sig")
+
+        # 3. RuleSet CSV export -> import round-trip into a fresh RuleSet
+        sets = client.get("/api/kb/rule-sets").json()
+        src_rs_id = sets[0]["id"]
+        exp_csv = client.get(f"/api/kb/rule-sets/{src_rs_id}/export-csv")
+        assert exp_csv.status_code == 200
+
+        dst_rs_id = client.post(
+            "/api/kb/rule-sets",
+            json={
+                "name": "CSV导入测试清单",
+                "description": "",
+                "doc_type": "PURCHASE",
+                "party_stance": "PARTY_A",
+                "version": "v1.0",
+            },
+        ).json()["id"]
+        imp_res = client.post(
+            f"/api/kb/rule-sets/{dst_rs_id}/import-csv",
+            files={"file": ("rules.csv", exp_csv.content, "text/csv")},
+        )
+        assert imp_res.status_code == 200
+        assert imp_res.json()["imported_count"] >= 5
+
+        # 4. LLM connection test & Auto-purge status & RBAC user admin
+        ping = client.post("/api/governance/settings/test-connection", json={})
+        assert ping.status_code == 200
+        assert ping.json()["ok"] is False
+
+        # Non-admin forbidden from creating users
+        forbid = client.post(
+            "/api/governance/users",
+            headers={"X-User": "legal"},
+            json={"username": "u_test", "display_name": "测试员", "role": "BUSINESS", "department": "研发部"},
+        )
+        assert forbid.status_code == 403
+
+        # Admin can create, update role, and delete user
+        created_u = client.post(
+            "/api/governance/users",
+            headers={"X-User": "admin"},
+            json={"username": "u_test", "display_name": "测试员", "role": "BUSINESS", "department": "研发部"},
+        )
+        assert created_u.status_code == 200
+        uid = created_u.json()["id"]
+        assert client.patch(
+            f"/api/governance/users/{uid}",
+            headers={"X-User": "admin"},
+            json={"role": "LEGAL"},
+        ).status_code == 200
+        assert client.delete(
+            f"/api/governance/users/{uid}",
+            headers={"X-User": "admin"},
+        ).status_code == 200
+
+        # Purge updates last_purge_at metadata
+        assert client.post("/api/governance/purge-expired").status_code == 200
+        st = client.get("/api/governance/settings").json()
+        assert st["last_purge_at"] is not None
+        assert "ocr_capabilities" in st

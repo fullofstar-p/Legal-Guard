@@ -97,7 +97,7 @@ export function WorkbenchPage({
 
   const handleUploadSubmit = async () => {
     if (!selectedFile) {
-      setError('请先选择需要审查的合同或方案文件（.docx / .pdf / .txt / .md）');
+      setError('请先选择需要审查的合同或方案文件（.docx / .pptx / .pdf / .txt / .md）');
       notify('warning', '请先选择待审文件');
       return;
     }
@@ -322,7 +322,7 @@ export function WorkbenchPage({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".docx,.pdf,.txt,.md"
+              accept=".docx,.pptx,.pdf,.txt,.md"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -343,8 +343,10 @@ export function WorkbenchPage({
                   点击或拖拽合同 / 方案文件到此处上传
                 </div>
                 <div className="text-xs text-slate-500 mt-1">
-                  支持 <code className="text-slate-700">.docx</code>（推荐，支持原生批注回写）、
-                  <code className="text-slate-700">.pdf</code>、<code className="text-slate-700">.txt/.md</code>
+                  支持 <code className="text-slate-700">.docx</code>（支持原生批注回写）、
+                  <code className="text-slate-700">.pptx</code>（幻灯片方案/表格/备注）、
+                  <code className="text-slate-700">.pdf</code>（{dashboard?.ocr_capabilities?.scanned_pdf_ready ? 'RapidOCR 扫描件就绪' : '文字型/Docker内置OCR'}）、
+                  <code className="text-slate-700">.txt/.md</code>
                 </div>
               </div>
             )}

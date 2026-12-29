@@ -133,6 +133,10 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  acceptHighConfidenceFindings: (taskId: string) =>
+    request<{ accepted_count: number }>(`/api/tasks/${taskId}/findings/accept-high-confidence`, {
+      method: 'POST',
+    }),
 
   // Knowledge Base & Rule Sets
   listRuleSets: () => request<RuleSet[]>('/api/kb/rule-sets'),
@@ -234,6 +238,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ rule_ids: ruleIds || null }),
     }),
+  importRuleSetCSV: (ruleSetId: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<{ imported_count: number; skipped_count: number }>(
+      `/api/kb/rule-sets/${ruleSetId}/import-csv`,
+      { method: 'POST', body: fd }
+    );
+  },
   uploadKBDocument: (file: File, title: string, docType: string) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -286,6 +298,26 @@ export const api = {
 
   // Governance & Settings
   listUsers: () => request<UserInfo[]>('/api/governance/users'),
+  createUser: (payload: {
+    username: string;
+    display_name: string;
+    role: string;
+    department: string;
+  }) =>
+    request<UserInfo>('/api/governance/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (
+    userId: string,
+    payload: { display_name?: string; role?: string; department?: string }
+  ) =>
+    request<{ ok: boolean }>(`/api/governance/users/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (userId: string) =>
+    request<{ ok: boolean }>(`/api/governance/users/${userId}`, { method: 'DELETE' }),
   listOutboundLogs: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
     const sp = new URLSearchParams();
     if (params.page) sp.set('page', String(params.page));
@@ -322,6 +354,21 @@ export const api = {
   updateSettings: (payload: Record<string, unknown>) =>
     request<SystemSettingsData>('/api/governance/settings', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testLLMConnection: (payload: {
+    llm_api_key?: string;
+    llm_base_url?: string;
+    llm_main_model?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      model: string;
+      latency_ms: number;
+      reply_preview: string;
+      error: string;
+    }>('/api/governance/settings/test-connection', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   purgeExpired: () =>

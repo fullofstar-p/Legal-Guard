@@ -54,6 +54,12 @@ export interface DashboardData {
   };
   llm_mode: 'LIVE' | 'DEMO';
   llm_main_model: string;
+  ocr_capabilities?: {
+    rapidocr_available: boolean;
+    pymupdf_available: boolean;
+    scanned_pdf_ready: boolean;
+    engine_label: string;
+  };
   samples: Array<{
     key: string;
     title: string;
@@ -263,6 +269,15 @@ export interface SystemSettingsData {
   llm_verifier_model: string;
   llm_fast_model: string;
   file_retention_days: number;
+  auto_purge_enabled: boolean;
+  last_purge_at: string | null;
+  last_purge_summary: string;
+  ocr_capabilities?: {
+    rapidocr_available: boolean;
+    pymupdf_available: boolean;
+    scanned_pdf_ready: boolean;
+    engine_label: string;
+  };
   presets: Array<{
     name: string;
     base_url: string;

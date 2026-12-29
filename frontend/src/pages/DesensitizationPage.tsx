@@ -71,6 +71,7 @@ export function DesensitizationPage({
   const [updating, setUpdating] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const [newTerm, setNewTerm] = useState('');
+  const [newTermType, setNewTermType] = useState<'ORG' | 'PERSON' | 'CUSTOM'>('CUSTOM');
   const [saveToGlobal, setSaveToGlobal] = useState(true);
   const [auditing, setAuditing] = useState(false);
   const [progress, setProgress] = useState({ pct: 0, message: '' });
@@ -166,7 +167,7 @@ export function DesensitizationPage({
       const updated = await api.updateDesensitization(taskId, {
         entities: data?.entities || [],
         add_term: term,
-        add_entity_type: 'CUSTOM',
+        add_entity_type: newTermType,
         add_to_global_dict: saveToGlobal,
       });
       setData(updated);
@@ -180,6 +181,26 @@ export function DesensitizationPage({
       const msg = err instanceof Error ? err.message : '补充敏感词失败';
       setError(msg);
       notify('error', '补充敏感词失败', msg);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  const handleWhitelistEntity = async (ent: DetectedEntity) => {
+    if (!data) return;
+    setUpdating(true);
+    try {
+      const next = data.entities.map((e) =>
+        e.id === ent.id ? { ...e, enabled: false } : e
+      );
+      const updated = await api.updateDesensitization(taskId, {
+        entities: next,
+        whitelist_term: ent.original,
+      });
+      setData(updated);
+      notify('success', `已加入全局脱敏白名单：${ent.original}`, '后续文档解析将不再误脱敏该词条');
+    } catch (err) {
+      notify('error', '加入白名单失败', err instanceof Error ? err.message : undefined);
     } finally {
       setUpdating(false);
     }
@@ -370,18 +391,28 @@ export function DesensitizationPage({
           {/* Manual Add Missed Sensitive Word */}
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
             <div className="text-xs font-semibold text-slate-800">补充漏网敏感词（支持左侧划选填入）</div>
-            <div className="flex gap-2">
+            <div className="flex gap-1.5">
+              <select
+                value={newTermType}
+                onChange={(e) => setNewTermType(e.target.value as 'ORG' | 'PERSON' | 'CUSTOM')}
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700"
+              >
+                <option value="CUSTOM">敏感词</option>
+                <option value="ORG">公司主体</option>
+                <option value="PERSON">自然人</option>
+              </select>
               <input
                 type="text"
                 value={newTerm}
                 onChange={(e) => setNewTerm(e.target.value)}
-                placeholder="输入或在左侧划选敏感词..."
-                className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                onKeyDown={(e) => e.key === 'Enter' && handleAddManualTerm()}
+                placeholder="输入或在左侧划选..."
+                className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
               <button
                 onClick={handleAddManualTerm}
                 disabled={updating || !newTerm.trim()}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-medium"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-medium shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" />
                 脱敏
@@ -437,17 +468,27 @@ export function DesensitizationPage({
                               <span className="text-[10px] text-slate-400">命中 {ent.count} 处</span>
                             </div>
                           </div>
-                          <button
-                            onClick={() => handleToggleEntity(ent.id)}
-                            disabled={updating}
-                            className={`shrink-0 px-2 py-1 rounded text-[11px] font-medium border ${
-                              ent.enabled
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200'
-                                : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-blue-50 hover:text-blue-700'
-                            }`}
-                          >
-                            {ent.enabled ? '已脱敏' : '已取消'}
-                          </button>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            <button
+                              onClick={() => handleToggleEntity(ent.id)}
+                              disabled={updating}
+                              className={`px-2 py-0.5 rounded text-[11px] font-medium border ${
+                                ent.enabled
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-blue-50 hover:text-blue-700'
+                              }`}
+                            >
+                              {ent.enabled ? '已脱敏' : '已取消'}
+                            </button>
+                            <button
+                              onClick={() => handleWhitelistEntity(ent)}
+                              disabled={updating}
+                              title="取消脱敏并永久加入全局白名单"
+                              className="text-[10px] text-slate-400 hover:text-blue-600 underline"
+                            >
+                              加白名单
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );

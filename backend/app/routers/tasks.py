@@ -7,7 +7,7 @@ import uuid
 from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -22,6 +22,7 @@ from app.models import (
     DocumentBlock,
     RuleFeedbackExample,
     RuleSet,
+    SystemSetting,
     User,
 )
 from app.schemas import BatchDeleteRequest, FindingReviewUpdate, FromSampleRequest, UpdateEntitiesRequest
@@ -38,8 +39,14 @@ from app.services.desensitizer import (
     restore_text,
 )
 from app.services.llm_client import load_llm_config
+from app.services.ocr_engine import get_ocr_capabilities
 from app.services.parser import parse_document
-from app.services.report_exporter import export_annotated_docx, export_summary_report_docx
+from app.services.report_exporter import (
+    export_annotated_docx,
+    export_findings_csv,
+    export_printable_html_report,
+    export_summary_report_docx,
+)
 
 router = APIRouter(prefix="/api/tasks", tags=["Audit Tasks"])
 
@@ -86,7 +93,10 @@ def _create_task_from_file(
         whitelist=whitelist,
     )
 
-    expires_at = datetime.now(timezone.utc) + timedelta(days=settings.file_retention_days)
+    ret_row = db.get(SystemSetting, "file_retention_days")
+    ret_days = int(ret_row.value) if ret_row and ret_row.value.isdigit() else settings.file_retention_days
+    expires_at = datetime.now(timezone.utc) + timedelta(days=ret_days)
+    ocr_note = f"（其中 {parse_res.ocr_pages_count} 页扫描件经本地 RapidOCR 识别）" if parse_res.ocr_pages_count else ""
     task = AuditTask(
         user_id=user.id,
         rule_set_id=rule_set.id,
@@ -98,7 +108,7 @@ def _create_task_from_file(
         amount_strategy=amount_strategy,
         status="AWAITING_CONFIRM",
         progress_pct=25,
-        progress_message="本地解析与三层实体脱敏已完成，等待人工确认放行",
+        progress_message=f"本地解析与三层实体脱敏已完成{ocr_note}，等待人工确认放行",
         has_tracked_changes=parse_res.has_tracked_changes,
         file_expires_at=expires_at,
     )
@@ -191,6 +201,7 @@ def get_dashboard_stats(
         },
         "llm_mode": "LIVE" if llm_cfg.api_key else "DEMO",
         "llm_main_model": llm_cfg.main_model if llm_cfg.api_key else "本地演示推理引擎（未配置外部 API Key）",
+        "ocr_capabilities": get_ocr_capabilities(),
         "samples": [
             {
                 "key": "purchase_contract",
@@ -203,6 +214,13 @@ def get_dashboard_stats(
                 "key": "tech_proposal",
                 "title": "智慧园区数据平台技术方案_样本.docx",
                 "desc": "含 AGPL-3.0 开源红线、99.999% SLA 超标承诺、缺失灾备方案及模糊验收措辞",
+                "doc_type": "PROPOSAL",
+                "party_stance": "NEUTRAL",
+            },
+            {
+                "key": "bidding_pptx",
+                "title": "智慧云底座招投标演示方案_样本.pptx",
+                "desc": "PPTX 幻灯片方案样本，含原生架构表格、AGPL-3.0 闭源封装红线与 99.995% SLA 超标承诺",
                 "doc_type": "PROPOSAL",
                 "party_stance": "NEUTRAL",
             },
@@ -322,8 +340,11 @@ async def upload_and_desensitize(
     user = _get_current_user(db, x_user)
     orig_name = file.filename or "document.docx"
     ext = Path(orig_name).suffix.lower()
-    if ext not in {".docx", ".pdf", ".txt", ".md"}:
-        raise HTTPException(status_code=400, detail=f"暂不支持 {ext}，请上传 .docx / .pdf / .txt / .md 文件")
+    if ext not in {".docx", ".pptx", ".pdf", ".txt", ".md"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"暂不支持 {ext}，请上传 .docx / .pptx / .pdf / .txt / .md 文件",
+        )
 
     dest = settings.data_path / "uploads" / f"{uuid.uuid4()}{ext}"
     with dest.open("wb") as fp:
@@ -350,6 +371,7 @@ def create_from_sample(
     sample_map = {
         "purchase_contract": ("2026年度IT设备采购框架合同_样本.docx", "PURCHASE"),
         "tech_proposal": ("智慧园区数据平台技术方案_样本.docx", "PROPOSAL"),
+        "bidding_pptx": ("智慧云底座招投标演示方案_样本.pptx", "PROPOSAL"),
     }
     if body.sample_key not in sample_map:
         raise HTTPException(status_code=400, detail="未知的样本标识")
@@ -368,7 +390,7 @@ def create_from_sample(
             raise HTTPException(status_code=404, detail="系统中暂无可用规则集")
         rule_set_id = rs.id
 
-    dest = settings.data_path / "uploads" / f"{uuid.uuid4()}.docx"
+    dest = settings.data_path / "uploads" / f"{uuid.uuid4()}{sample_src.suffix.lower()}"
     shutil.copy2(sample_src, dest)
 
     task = _create_task_from_file(
@@ -734,6 +756,53 @@ def review_finding(
 
     db.commit()
     return {"ok": True, "saved_exception": saved_exception}
+
+
+@router.post("/{task_id}/findings/accept-high-confidence")
+def accept_high_confidence_findings(task_id: str, db: Session = Depends(get_db)):
+    """One-click accept all pending high-confidence (>=85%) actionable findings."""
+    findings = (
+        db.query(AuditFinding)
+        .filter(
+            AuditFinding.task_id == task_id,
+            AuditFinding.human_review_status == "PENDING",
+            AuditFinding.confidence_score >= 0.85,
+            AuditFinding.status.in_(["NON_COMPLIANT", "MISSING"]),
+        )
+        .all()
+    )
+    for f in findings:
+        f.human_review_status = "ACCEPTED"
+    db.commit()
+    return {"accepted_count": len(findings)}
+
+
+@router.get("/{task_id}/export/report-html")
+def download_printable_html_report(task_id: str, db: Session = Depends(get_db)):
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
+    findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
+    html_str = export_printable_html_report(task, findings, mapping)
+    return HTMLResponse(content=html_str)
+
+
+@router.get("/{task_id}/export/findings-csv")
+def download_findings_csv(task_id: str, db: Session = Depends(get_db)):
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
+    findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
+    csv_bytes = export_findings_csv(task, findings, mapping)
+    stem = Path(task.file_name).stem
+    encoded = quote(f"{stem}_合规审查台账.csv")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )
 
 
 @router.get("/{task_id}/export/annotated-docx")

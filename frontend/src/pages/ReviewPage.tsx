@@ -4,17 +4,21 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  CheckCheck,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Crosshair,
   Download,
+  FileSpreadsheet,
   FileWarning,
   Flag,
   HelpCircle,
   Loader2,
+  Printer,
   RefreshCw,
   Scale,
+  Search,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -231,6 +235,7 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
   const [fpModalFinding, setFpModalFinding] = useState<AuditFinding | null>(null);
   const [fpReason, setFpReason] = useState('');
   const [fpSaveException, setFpSaveException] = useState(true);
+  const [docSearch, setDocSearch] = useState('');
 
   const leftScrollRef = useRef<HTMLDivElement | null>(null);
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
@@ -515,12 +520,30 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
             重新审查
           </button>
           <a
+            href={`/api/tasks/${taskId}/export/report-html`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => notify('info', '已在新标签页打开 A4 排版级 PDF 报告预览')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            打印 / PDF 报告
+          </a>
+          <a
+            href={`/api/tasks/${taskId}/export/findings-csv`}
+            onClick={() => notify('info', '正在导出 Excel 兼容 CSV 风险台账...')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Excel 台账
+          </a>
+          <a
             href={`/api/tasks/${taskId}/export/report-docx`}
             onClick={() => notify('info', '正在生成并下载汇总报告 Word...')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
           >
             <Download className="w-3.5 h-3.5" />
-            导出汇总报告 Word
+            汇总 Word
           </a>
           {data.task.can_export_annotated_docx && (
             <a
@@ -529,7 +552,7 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
             >
               <Download className="w-3.5 h-3.5" />
-              导出带原生批注 Word
+              带原生批注 Word
             </a>
           )}
         </div>
@@ -554,29 +577,40 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
               </span>
             </div>
 
-            {anchoredFindings.length > 0 && (
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-slate-500 font-mono">
-                  {activeAnchoredIndex >= 0
-                    ? `定位 ${activeAnchoredIndex + 1} / ${anchoredFindings.length}`
-                    : `共 ${anchoredFindings.length} 处定位`}
-                </span>
-                <button
-                  onClick={() => stepAnchoredFinding(-1)}
-                  title="上一处高亮条款"
-                  className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={() => stepAnchoredFinding(1)}
-                  title="下一处高亮条款"
-                  className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
+            <div className="flex items-center gap-2">
+              <div className="relative">
+                <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  value={docSearch}
+                  onChange={(e) => setDocSearch(e.target.value)}
+                  placeholder="搜原文..."
+                  className="pl-6 pr-2 py-1 rounded border border-slate-200 bg-slate-50 text-[11px] w-28 focus:w-40 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500 transition-all"
+                />
               </div>
-            )}
+              {anchoredFindings.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 font-mono">
+                    {activeAnchoredIndex >= 0
+                      ? `定位 ${activeAnchoredIndex + 1} / ${anchoredFindings.length}`
+                      : `共 ${anchoredFindings.length} 处定位`}
+                  </span>
+                  <button
+                    onClick={() => stepAnchoredFinding(-1)}
+                    title="上一处高亮条款"
+                    className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => stepAnchoredFinding(1)}
+                    title="下一处高亮条款"
+                    className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Sticky Banner when Active Finding is MISSING or Unanchored */}
@@ -611,7 +645,13 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
           {/* Scrollable Original Document */}
           <div ref={leftScrollRef} className="flex-1 overflow-y-auto p-5">
             <div className="max-w-3xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-7 space-y-3">
-              {data.blocks.map((blk) => {
+              {data.blocks
+                .filter((blk) =>
+                  docSearch.trim()
+                    ? blk.text.toLowerCase().includes(docSearch.trim().toLowerCase())
+                    : true
+                )
+                .map((blk) => {
                 const attachedFindings = blockFindingsMap.get(blk.id) || [];
                 const activeOnThisBlock = attachedFindings.find((f) => f.id === activeFindingId) || null;
                 const primaryFinding = activeOnThisBlock || attachedFindings[0] || null;
@@ -697,32 +737,60 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
 
         {/* RIGHT PANE: Filterable Explainable Confidence Cards */}
         <div className="lg:col-span-6 flex flex-col min-h-0 bg-slate-50">
-          {/* Filter Pills */}
-          <div className="px-5 py-3 bg-white border-b border-slate-200 flex flex-wrap gap-1.5 shrink-0">
-            {(
-              [
-                ['ALL', `全部 (${data.counts.total})`],
-                ['FOCUS', `聚焦高风险与低置信 (${data.counts.focus_high_or_low_conf})`],
-                ['NON_COMPLIANT', `不合规 (${data.counts.non_compliant})`],
-                ['MISSING', `条款缺失 (${data.counts.missing})`],
-                ['UNCERTAIN', `存疑待核 (${data.counts.uncertain})`],
-                ['COMPLIANT', `合规 (${data.counts.compliant})`],
-              ] as Array<[FilterKey, string]>
-            ).map(([k, label]) => (
+          {/* Filter Pills + One-Click Accept High Confidence */}
+          <div className="px-5 py-3 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['ALL', `全部 (${data.counts.total})`],
+                  ['FOCUS', `聚焦高风险与低置信 (${data.counts.focus_high_or_low_conf})`],
+                  ['NON_COMPLIANT', `不合规 (${data.counts.non_compliant})`],
+                  ['MISSING', `条款缺失 (${data.counts.missing})`],
+                  ['UNCERTAIN', `存疑待核 (${data.counts.uncertain})`],
+                  ['COMPLIANT', `合规 (${data.counts.compliant})`],
+                ] as Array<[FilterKey, string]>
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  onClick={() => setFilter(k)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                    filter === k
+                      ? k === 'FOCUS'
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {data.findings.some(
+              (f) =>
+                f.human_review_status === 'PENDING' &&
+                f.confidence_score >= 0.85 &&
+                (f.effective_status === 'NON_COMPLIANT' || f.effective_status === 'MISSING')
+            ) && (
               <button
-                key={k}
-                onClick={() => setFilter(k)}
-                className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
-                  filter === k
-                    ? k === 'FOCUS'
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
+                onClick={async () => {
+                  try {
+                    const res = await api.acceptHighConfidenceFindings(taskId);
+                    await loadData();
+                    notify(
+                      'success',
+                      `已一键采纳 ${res.accepted_count} 条高置信（≥85%）修改建议`
+                    );
+                  } catch (err) {
+                    notify('error', '批量采纳失败', err instanceof Error ? err.message : undefined);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold"
               >
-                {label}
+                <CheckCheck className="w-3.5 h-3.5" />
+                一键采纳高置信建议
               </button>
-            ))}
+            )}
           </div>
 
           {/* Cards List */}

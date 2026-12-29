@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -5,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.database import Base, SessionLocal, engine
 from app.routers import governance, kb, tasks
 from app.seed import seed_initial_data
+from app.services.scheduler import auto_purge_loop
 
 
 @asynccontextmanager
@@ -15,12 +17,21 @@ async def lifespan(_app: FastAPI):
         seed_initial_data(db)
     finally:
         db.close()
-    yield
+
+    purge_task = asyncio.create_task(auto_purge_loop())
+    try:
+        yield
+    finally:
+        purge_task.cancel()
+        try:
+            await purge_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
     title="法智合规 LegalGuard — 企业合同与方案 AI 合规审查系统",
-    version="1.0.0-mvp",
+    version="2.0.0-phase2",
     lifespan=lifespan,
 )
 
@@ -39,4 +50,4 @@ app.include_router(governance.router)
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "service": "legalguard-backend"}
+    return {"status": "ok", "service": "legalguard-backend", "phase": "phase2"}

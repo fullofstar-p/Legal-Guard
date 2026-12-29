@@ -6,6 +6,8 @@ import re
 from pypdf import PdfReader
 
 from app.services.docx_xml import read_docx_structure
+from app.services.ocr_engine import ocr_pdf_page
+from app.services.pptx_xml import read_pptx_structure
 
 
 @dataclass
@@ -14,7 +16,7 @@ class ParsedBlock:
     block_type: str  # heading | paragraph | table
     section_path: str
     page_num: int
-    xml_xpath: str  # e.g. "p:12" or "tbl:1"
+    xml_xpath: str  # e.g. "p:12", "tbl:1", "slide:2:1", "pdf:p1:0"
     raw_text: str
 
 
@@ -22,6 +24,7 @@ class ParsedBlock:
 class ParseResult:
     blocks: List[ParsedBlock]
     has_tracked_changes: bool = False
+    ocr_pages_count: int = 0
 
 
 _HEADING_PATTERNS = [
@@ -81,16 +84,51 @@ def parse_docx(file_path: Path) -> ParseResult:
     return ParseResult(blocks=blocks, has_tracked_changes=has_tracked)
 
 
+def parse_pptx(file_path: Path) -> ParseResult:
+    items = read_pptx_structure(file_path)
+    blocks: List[ParsedBlock] = []
+    current_section = "幻灯片首页"
+    order = 0
+
+    for slide_num, block_type, xml_xpath, text in items:
+        if block_type == "heading":
+            current_section = text[:80]
+        blocks.append(
+            ParsedBlock(
+                order_index=order,
+                block_type=block_type,
+                section_path=current_section,
+                page_num=slide_num,
+                xml_xpath=xml_xpath,
+                raw_text=text,
+            )
+        )
+        order += 1
+
+    return ParseResult(blocks=blocks, has_tracked_changes=False)
+
+
 def parse_pdf(file_path: Path) -> ParseResult:
     reader = PdfReader(str(file_path))
     blocks: List[ParsedBlock] = []
     current_section = "第 1 页"
     order = 0
+    ocr_pages = 0
 
     for page_idx, page in enumerate(reader.pages, start=1):
         raw_page = (page.extract_text() or "").strip()
-        if not raw_page:
-            raw_page = f"[第 {page_idx} 页未检测到可选中文字层，若为扫描件请在 Docker 生产环境启用 RapidOCR]"
+        # Low text coverage (< 25 chars) -> likely a scanned image PDF page -> trigger local RapidOCR!
+        if len(raw_page) < 25:
+            ocr_text = ocr_pdf_page(file_path, page_idx - 1, pypdf_page=page)
+            if ocr_text:
+                raw_page = ocr_text
+                ocr_pages += 1
+            elif not raw_page:
+                raw_page = (
+                    f"[第 {page_idx} 页检测为扫描图片页，当前本地环境未安装 RapidOCR；"
+                    f"使用 Docker 部署镜像后将自动启用纯 CPU RapidOCR 识别]"
+                )
+
         paragraphs = [
             p.strip()
             for p in re.split(r"\n{2,}|(?=\n第[一二三四五六七八九十\d]+[条章节])", raw_page)
@@ -117,7 +155,7 @@ def parse_pdf(file_path: Path) -> ParseResult:
             )
             order += 1
 
-    return ParseResult(blocks=blocks, has_tracked_changes=False)
+    return ParseResult(blocks=blocks, has_tracked_changes=False, ocr_pages_count=ocr_pages)
 
 
 def parse_text(file_path: Path) -> ParseResult:
@@ -153,8 +191,10 @@ def parse_document(file_path: Path) -> ParseResult:
     ext = file_path.suffix.lower()
     if ext == ".docx":
         return parse_docx(file_path)
+    if ext == ".pptx":
+        return parse_pptx(file_path)
     if ext == ".pdf":
         return parse_pdf(file_path)
     if ext in {".txt", ".md"}:
         return parse_text(file_path)
-    raise ValueError(f"暂不支持的文件格式: {ext}（Phase 1 支持 .docx / .pdf / .txt / .md）")
+    raise ValueError(f"暂不支持的文件格式: {ext}（支持 .docx / .pptx / .pdf / .txt / .md）")

@@ -12,6 +12,7 @@ from app.models import (
     User,
 )
 from app.services.docx_xml import write_simple_docx
+from app.services.pptx_xml import write_simple_pptx
 from app.services.retriever import compute_local_embedding
 
 
@@ -120,6 +121,43 @@ def _ensure_sample_docx_files():
                 (
                     "p",
                     "项目分需求确认、系统部署、联调试运行三阶段交付，整体建设周期 4 个月，各方将在合理商业努力下共同推进终验。",
+                ),
+            ],
+        )
+
+    # Sample 3: PPTX Bidding Proposal Deck
+    pptx_path = sample_dir / "智慧云底座招投标演示方案_样本.pptx"
+    if not pptx_path.exists():
+        write_simple_pptx(
+            pptx_path,
+            [
+                (
+                    "智慧云底座与政企数据中台投标演示方案",
+                    [
+                        "投标单位：星辰智能科技有限公司    方案负责人：赵启明    联系电话：13688889999",
+                        "项目代号：天穹核心项目    方案报价总计：人民币 6,800,000 元",
+                    ],
+                    None,
+                ),
+                (
+                    "核心架构与开源组件清单",
+                    [
+                        "数据采集网关计划直接集成 AGPL-3.0 协议组件进行闭源封装交付，大幅缩短研发工期。",
+                        "全部政务敏感数据均存储于境内合规云机房，严格满足等保三级与《数据安全法》规范。",
+                    ],
+                    [
+                        ["模块名称", "采用组件", "开源协议", "交付形态"],
+                        ["实时同步网关", "SyncCore", "AGPL-3.0", "闭源商业安装包"],
+                        ["分布式缓存", "Redis", "BSD-3", "标准容器镜像"],
+                    ],
+                ),
+                (
+                    "运维保障与 SLA 服务承诺",
+                    [
+                        "我方承诺核心业务集群全年 7×24 小时不间断运行，系统可用性 SLA 达到 99.995%，超出承诺即按月费双倍赔付。",
+                        "验收方式将在合理商业努力下由双方另行友好确认。",
+                    ],
+                    None,
                 ),
             ],
         )

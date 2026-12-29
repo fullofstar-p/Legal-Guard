@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
+  CheckCircle2,
+  Cpu,
   KeyRound,
+  Loader2,
   Lock,
   Plus,
   Search,
   ShieldAlert,
   Trash2,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
@@ -17,6 +23,12 @@ interface GovernancePageProps {
   currentUser: UserInfo | null;
   onSettingsUpdated: () => void;
 }
+
+const ROLE_BADGE: Record<string, { label: string; cls: string }> = {
+  ADMIN: { label: '系统管理员 (ADMIN)', cls: 'bg-purple-50 text-purple-700 border-purple-200' },
+  LEGAL: { label: '法务审核员 (LEGAL)', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+  BUSINESS: { label: '业务经办人 (BUSINESS)', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+};
 
 export function GovernancePage({ mode, currentUser, onSettingsUpdated }: GovernancePageProps) {
   const { notify, confirm } = useFeedback();
@@ -30,8 +42,18 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
   const [logKeyword, setLogKeyword] = useState('');
   const [logsError, setLogsError] = useState('');
 
-  // Settings & Sensitive terms paginated state
+  // Settings, OCR & Auto-purge state
   const [settingsData, setSettingsData] = useState<SystemSettingsData | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connResult, setConnResult] = useState<{
+    ok: boolean;
+    model: string;
+    latency_ms: number;
+    reply_preview: string;
+    error: string;
+  } | null>(null);
+
+  // Sensitive terms paginated state
   const [terms, setTerms] = useState<
     Array<{ id: string; term: string; entity_type: string; is_whitelist: boolean }>
   >([]);
@@ -42,6 +64,16 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
   const [termKeyword, setTermKeyword] = useState('');
   const [selectedTermIds, setSelectedTermIds] = useState<string[]>([]);
 
+  // RBAC team users state
+  const [users, setUsers] = useState<UserInfo[]>([]);
+  const [showAddUser, setShowAddUser] = useState(false);
+  const [userForm, setUserForm] = useState({
+    username: '',
+    display_name: '',
+    role: 'BUSINESS',
+    department: '供应链采购部',
+  });
+
   const [form, setForm] = useState({
     llm_api_key: '',
     llm_base_url: '',
@@ -49,10 +81,13 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
     llm_verifier_model: '',
     llm_fast_model: '',
     file_retention_days: 7,
+    auto_purge_enabled: true,
   });
   const [newTerm, setNewTerm] = useState('');
   const [newTermType, setNewTermType] = useState('ORG');
   const [newTermWhitelist, setNewTermWhitelist] = useState(false);
+
+  const isAdmin = currentUser?.role === 'ADMIN';
 
   const loadLogs = useCallback(async () => {
     setLogsError('');
@@ -73,8 +108,9 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
 
   const loadSettingsOnly = useCallback(async () => {
     try {
-      const st = await api.getSettings();
+      const [st, uList] = await Promise.all([api.getSettings(), api.listUsers()]);
       setSettingsData(st);
+      setUsers(uList);
       setForm({
         llm_api_key: '',
         llm_base_url: st.llm_base_url,
@@ -82,6 +118,7 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
         llm_verifier_model: st.llm_verifier_model,
         llm_fast_model: st.llm_fast_model,
         file_retention_days: st.file_retention_days,
+        auto_purge_enabled: st.auto_purge_enabled,
       });
     } catch (err) {
       notify('error', '加载系统设置失败', err instanceof Error ? err.message : undefined);
@@ -123,6 +160,7 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
       llm_verifier_model: form.llm_verifier_model,
       llm_fast_model: form.llm_fast_model,
       file_retention_days: Number(form.file_retention_days) || 7,
+      auto_purge_enabled: form.auto_purge_enabled,
     };
     if (form.llm_api_key.trim()) {
       payload.llm_api_key = form.llm_api_key.trim();
@@ -132,9 +170,31 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
       setSettingsData(updated);
       setForm((f) => ({ ...f, llm_api_key: '' }));
       onSettingsUpdated();
-      notify('success', '系统与大模型网关配置已保存', '新模型配置已热更新生效，无需重启服务');
+      notify('success', '系统与大模型网关配置已保存', '新配置与定时清理策略已热更新生效');
     } catch (err) {
       notify('error', '保存配置失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    setConnResult(null);
+    try {
+      const res = await api.testLLMConnection({
+        llm_api_key: form.llm_api_key.trim() || undefined,
+        llm_base_url: form.llm_base_url.trim() || undefined,
+        llm_main_model: form.llm_main_model.trim() || undefined,
+      });
+      setConnResult(res);
+      if (res.ok) {
+        notify('success', `API 连通成功（${res.latency_ms}ms）`, `模型 ${res.model} 响应正常`);
+      } else {
+        notify('error', 'API 连通测试未通过', res.error);
+      }
+    } catch (err) {
+      notify('error', '连通测试异常', err instanceof Error ? err.message : undefined);
+    } finally {
+      setTestingConn(false);
     }
   };
 
@@ -148,6 +208,7 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
     if (!ok) return;
     try {
       const res = await api.purgeExpired();
+      await loadSettingsOnly();
       notify(
         'success',
         '过期敏感数据清理完成',
@@ -155,6 +216,52 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
       );
     } catch (err) {
       notify('error', '清理失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleCreateUser = async () => {
+    if (!userForm.username.trim() || !userForm.display_name.trim()) {
+      notify('warning', '请填写登录账号和成员姓名');
+      return;
+    }
+    try {
+      await api.createUser(userForm);
+      setShowAddUser(false);
+      setUserForm({ username: '', display_name: '', role: 'BUSINESS', department: '供应链采购部' });
+      await loadSettingsOnly();
+      onSettingsUpdated();
+      notify('success', '团队成员已创建', '可在左下角身份切换器中验证对应 RBAC 权限');
+    } catch (err) {
+      notify('error', '创建成员失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleRoleChange = async (u: UserInfo, nextRole: string) => {
+    try {
+      await api.updateUser(u.id, { role: nextRole });
+      await loadSettingsOnly();
+      onSettingsUpdated();
+      notify('success', `已更新 ${u.display_name} 的角色为 ${nextRole}`);
+    } catch (err) {
+      notify('error', '更新角色失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleDeleteUser = async (u: UserInfo) => {
+    const ok = await confirm({
+      title: '确认移除团队成员？',
+      description: `将移除账号「${u.display_name} (${u.username})」，请确认该成员不再需要登录本系统。`,
+      confirmText: '确认移除',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteUser(u.id);
+      await loadSettingsOnly();
+      onSettingsUpdated();
+      notify('success', '成员已移除', u.display_name);
+    } catch (err) {
+      notify('error', '移除成员失败', err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -292,6 +399,7 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
                 pageSize={logPageSize}
                 total={logTotal}
                 totalPages={logTotalPages}
+                unitLabel="条日志"
                 pageSizeOptions={[5, 10, 20, 50]}
                 onPageChange={setLogPage}
                 onPageSizeChange={(sz) => {
@@ -309,10 +417,54 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-6">
       <div>
-        <h1 className="text-xl font-bold text-slate-900">系统与外部模型网关设置</h1>
+        <h1 className="text-xl font-bold text-slate-900">系统治理、外部模型网关与权限设置</h1>
         <p className="text-sm text-slate-500 mt-0.5">
-          采用统一 OpenAI 兼容适配层，支持热切换 DeepSeek / 通义千问等国内主流商业模型，并管理公司自定义脱敏词库。
+          配置 OpenAI 兼容外部大模型与连通探针、管理自动清理策略与本地 OCR 状态、维护自定义脱敏词库及团队 RBAC 角色。
         </p>
+      </div>
+
+      {/* Local Engine & Auto-Purge Status Strip */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shrink-0">
+            <Cpu className="w-4 h-4" />
+          </div>
+          <div className="text-xs space-y-1">
+            <div className="font-semibold text-slate-900">本地文档解析与扫描件 OCR 引擎</div>
+            <div className="text-slate-600">
+              {settingsData?.ocr_capabilities?.engine_label || '检测中...'}
+            </div>
+            <div className="text-[11px] text-slate-400">
+              全格式支持：.docx / .pptx（含表格与备注）/ .pdf / .txt / .md
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-600 shrink-0">
+            <Activity className="w-4 h-4" />
+          </div>
+          <div className="text-xs space-y-1">
+            <div className="font-semibold text-slate-900 flex items-center gap-2">
+              <span>敏感原件与映射库定时自动销毁</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] ${
+                  form.auto_purge_enabled
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                {form.auto_purge_enabled ? '已开启 (每6小时巡检)' : '已暂停'}
+              </span>
+            </div>
+            <div className="text-slate-600">{settingsData?.last_purge_summary || '尚未执行定时清理'}</div>
+            {settingsData?.last_purge_at && (
+              <div className="text-[11px] text-slate-400">
+                上次执行：{new Date(settingsData.last_purge_at).toLocaleString('zh-CN')}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* LLM Gateway Config Card */}
@@ -334,7 +486,7 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
                     llm_verifier_model: p.verifier_model,
                     llm_fast_model: p.fast_model,
                   }));
-                  notify('info', `已套用预设：${p.name}`, '填入 API Key 后点击「保存并热生效」即可启用');
+                  notify('info', `已套用预设：${p.name}`, '填入 API Key 后点击「测试连通性」或「保存并热生效」');
                 }}
                 className="text-[11px] px-2.5 py-1 rounded-md bg-slate-100 hover:bg-blue-50 hover:text-blue-700 text-slate-700 font-medium"
               >
@@ -382,31 +534,169 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
             />
           </div>
           <div>
-            <label className="block text-slate-600 mb-1">原件与脱敏映射表自动清理周期（天）</label>
+            <label className="block text-slate-600 mb-1">轻量提取模型（AI 提炼制度规则草稿）</label>
             <input
-              type="number"
-              min={1}
-              max={90}
-              value={form.file_retention_days}
-              onChange={(e) => setForm({ ...form, file_retention_days: Number(e.target.value) })}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2"
+              value={form.llm_fast_model}
+              onChange={(e) => setForm({ ...form, llm_fast_model: e.target.value })}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
             />
+          </div>
+          <div className="flex items-end gap-4">
+            <div className="flex-1">
+              <label className="block text-slate-600 mb-1">敏感原件保留周期（天）</label>
+              <input
+                type="number"
+                min={1}
+                max={90}
+                value={form.file_retention_days}
+                onChange={(e) => setForm({ ...form, file_retention_days: Number(e.target.value) })}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2"
+              />
+            </div>
+            <label className="inline-flex items-center gap-2 pb-2 text-xs text-slate-700 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={form.auto_purge_enabled}
+                onChange={(e) => setForm({ ...form, auto_purge_enabled: e.target.checked })}
+                className="rounded border-slate-300 text-blue-600"
+              />
+              启用定时自动销毁
+            </label>
           </div>
         </div>
 
-        <div className="flex items-center justify-between pt-2">
+        {connResult && (
+          <div
+            className={`p-3 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+              connResult.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {connResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+              )}
+              <span>
+                {connResult.ok
+                  ? `连通成功 · 模型 ${connResult.model} · 延迟 ${connResult.latency_ms}ms · 响应「${connResult.reply_preview}」`
+                  : `连通失败：${connResult.error}`}
+              </span>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
           <button
             onClick={handlePurgeExpired}
             className="text-xs text-slate-600 hover:text-rose-700 underline"
           >
             立即执行过期文件与映射表销毁
           </button>
-          <button
-            onClick={handleSaveSettings}
-            className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
-          >
-            保存并热生效
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              disabled={testingConn}
+              onClick={handleTestConnection}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-medium"
+            >
+              {testingConn ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+              测试 API 连通性
+            </button>
+            <button
+              onClick={handleSaveSettings}
+              className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
+            >
+              保存并热生效
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* RBAC Team Member Management */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-blue-600" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">团队成员与 RBAC 权限管理</h2>
+              <p className="text-[11px] text-slate-500">
+                ADMIN：全权管理成员/模型/审计 · LEGAL：维护知识库规则与全局审查 · BUSINESS：仅上传与查看本人审查记录
+              </p>
+            </div>
+          </div>
+          {isAdmin ? (
+            <button
+              onClick={() => setShowAddUser(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              新增成员
+            </button>
+          ) : (
+            <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
+              仅 ADMIN 角色可增删改成员（可在左下角切换至系统管理员）
+            </span>
+          )}
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <th className="py-2.5 px-5 font-medium">成员姓名</th>
+                <th className="py-2.5 px-4 font-medium">登录账号</th>
+                <th className="py-2.5 px-4 font-medium">所属部门</th>
+                <th className="py-2.5 px-4 font-medium">RBAC 角色</th>
+                {isAdmin && <th className="py-2.5 px-5 font-medium text-right">操作</th>}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {users.map((u) => {
+                const rb = ROLE_BADGE[u.role] || ROLE_BADGE.BUSINESS;
+                return (
+                  <tr key={u.id} className="hover:bg-slate-50/70">
+                    <td className="py-3 px-5 font-semibold text-slate-900">{u.display_name}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600">{u.username}</td>
+                    <td className="py-3 px-4 text-slate-600">{u.department}</td>
+                    <td className="py-3 px-4">
+                      {isAdmin && u.username !== 'admin' ? (
+                        <select
+                          value={u.role}
+                          onChange={(e) => handleRoleChange(u, e.target.value)}
+                          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs"
+                        >
+                          <option value="ADMIN">系统管理员 (ADMIN)</option>
+                          <option value="LEGAL">法务审核员 (LEGAL)</option>
+                          <option value="BUSINESS">业务经办人 (BUSINESS)</option>
+                        </select>
+                      ) : (
+                        <span className={`px-2 py-0.5 rounded-full border text-[11px] font-medium ${rb.cls}`}>
+                          {rb.label}
+                        </span>
+                      )}
+                    </td>
+                    {isAdmin && (
+                      <td className="py-3 px-5 text-right">
+                        {u.username !== 'admin' && u.username !== 'legal' ? (
+                          <button
+                            onClick={() => handleDeleteUser(u)}
+                            className="text-slate-400 hover:text-rose-600 p-1"
+                            title="移除成员"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">内置核心账号</span>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -544,6 +834,7 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
           pageSize={termPageSize}
           total={termTotal}
           totalPages={termTotalPages}
+          unitLabel="个词条"
           pageSizeOptions={[10, 15, 30, 50]}
           onPageChange={setTermPage}
           onPageSizeChange={(sz) => {
@@ -552,6 +843,71 @@ export function GovernancePage({ mode, currentUser, onSettingsUpdated }: Governa
           }}
         />
       </div>
+
+      {/* Add Team User Modal */}
+      {showAddUser && (
+        <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-5 space-y-3.5">
+            <h3 className="text-base font-bold text-slate-900">新增团队成员账号</h3>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-600 mb-1">登录账号（英文/数字）</label>
+                <input
+                  value={userForm.username}
+                  onChange={(e) => setUserForm({ ...userForm, username: e.target.value })}
+                  placeholder="例如：zhangsan"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">成员姓名与头衔</label>
+                <input
+                  value={userForm.display_name}
+                  onChange={(e) => setUserForm({ ...userForm, display_name: e.target.value })}
+                  placeholder="例如：张三（法务专员）"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">RBAC 角色</label>
+                  <select
+                    value={userForm.role}
+                    onChange={(e) => setUserForm({ ...userForm, role: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-2"
+                  >
+                    <option value="BUSINESS">业务经办人 (BUSINESS)</option>
+                    <option value="LEGAL">法务审核员 (LEGAL)</option>
+                    <option value="ADMIN">系统管理员 (ADMIN)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">所属部门</label>
+                  <input
+                    value={userForm.department}
+                    onChange={(e) => setUserForm({ ...userForm, department: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowAddUser(false)}
+                className="px-3.5 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-100"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleCreateUser}
+                className="px-4 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white"
+              >
+                创建成员
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
