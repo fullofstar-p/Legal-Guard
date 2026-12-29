@@ -3,10 +3,10 @@ import {
   FileSearch,
   Lock,
   Settings,
-  ShieldCheck,
   UserCheck,
 } from 'lucide-react';
 import type { UserInfo } from '../types';
+import { BrandLogo } from './BrandLogo';
 
 export type NavKey = 'workbench' | 'kb' | 'audit-logs' | 'settings';
 
@@ -44,9 +44,7 @@ export function Sidebar({
     <aside className="w-64 shrink-0 bg-slate-900 text-slate-200 flex flex-col border-r border-slate-800 select-none">
       {/* Brand Header */}
       <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-3">
-        <div className="w-9 h-9 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400">
-          <ShieldCheck className="w-5 h-5" />
-        </div>
+        <BrandLogo className="w-10 h-10 shrink-0 drop-shadow-sm" />
         <div>
           <div className="font-semibold text-white tracking-tight text-[15px]">法智合规 LegalGuard</div>
           <div className="text-[11px] text-slate-400">本地脱敏 · 双引擎合规审查</div>

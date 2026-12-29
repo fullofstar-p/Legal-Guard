@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./docs/assets/logo-horizontal.svg" alt="法智合规 LegalGuard Logo" height="68" />
+</p>
+
 # 法智合规 LegalGuard — 企业合同与方案 AI 合规审查系统
 
 面向企业法务、合规与业务团队的**混合安全架构 AI 合规审查系统**：文档解析、合规知识库检索与可逆脱敏全部运行在公司本地；经人工确认放行后的脱敏文本再调用外部商业大模型 API 进行 **Checklist + RAG 双引擎并发审查**与 **Verifier 二次复核**；最终在本地还原真实实体并输出带**多维可解释置信度**的双栏联动审阅台、Word 原生批注回写、A4 排版级 PDF 报告与 Excel 风险台账。
