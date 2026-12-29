@@ -2,11 +2,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
+from app.pagination import paginate_query
 from app.models import (
     AuditTask,
     CustomSensitiveTerm,
@@ -15,7 +17,7 @@ from app.models import (
     SystemSetting,
     User,
 )
-from app.schemas import SensitiveTermCreate, SystemSettingsUpdate
+from app.schemas import BatchDeleteRequest, SensitiveTermCreate, SystemSettingsUpdate
 from app.services.llm_client import load_llm_config
 
 router = APIRouter(prefix="/api/governance", tags=["Governance & Security"])
@@ -38,6 +40,9 @@ def list_users(db: Session = Depends(get_db)):
 
 @router.get("/outbound-logs")
 def list_outbound_logs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    keyword: str = Query(""),
     x_user: Optional[str] = Header(default="legal", alias="X-User"),
     db: Session = Depends(get_db),
 ):
@@ -45,9 +50,19 @@ def list_outbound_logs(
     if user and user.role == "BUSINESS":
         raise HTTPException(status_code=403, detail="权限不足：仅管理员或法务可查看出境脱敏审计日志")
 
-    logs = db.query(OutboundAPIAuditLog).order_by(OutboundAPIAuditLog.created_at.desc()).limit(100).all()
+    q = db.query(OutboundAPIAuditLog)
+    if keyword.strip():
+        kw = f"%{keyword.strip()}%"
+        q = q.filter(
+            or_(
+                OutboundAPIAuditLog.provider_model.ilike(kw),
+                OutboundAPIAuditLog.stage.ilike(kw),
+                OutboundAPIAuditLog.sent_desensitized_payload.ilike(kw),
+            )
+        )
+    logs, meta = paginate_query(q.order_by(OutboundAPIAuditLog.created_at.desc()), page=page, page_size=page_size)
     task_map = {t.id: t.file_name for t in db.query(AuditTask).all()}
-    return [
+    items = [
         {
             "id": lg.id,
             "task_id": lg.task_id,
@@ -62,12 +77,21 @@ def list_outbound_logs(
         }
         for lg in logs
     ]
+    return {"items": items, **meta}
 
 
 @router.get("/sensitive-terms")
-def list_sensitive_terms(db: Session = Depends(get_db)):
-    terms = db.query(CustomSensitiveTerm).order_by(CustomSensitiveTerm.created_at.desc()).all()
-    return [
+def list_sensitive_terms(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1, le=100),
+    keyword: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    q = db.query(CustomSensitiveTerm)
+    if keyword.strip():
+        q = q.filter(CustomSensitiveTerm.term.ilike(f"%{keyword.strip()}%"))
+    terms, meta = paginate_query(q.order_by(CustomSensitiveTerm.created_at.desc()), page=page, page_size=page_size)
+    items = [
         {
             "id": t.id,
             "term": t.term,
@@ -76,6 +100,7 @@ def list_sensitive_terms(db: Session = Depends(get_db)):
         }
         for t in terms
     ]
+    return {"items": items, **meta}
 
 
 @router.post("/sensitive-terms")
@@ -108,6 +133,17 @@ def delete_sensitive_term(term_id: str, db: Session = Depends(get_db)):
     db.delete(t)
     db.commit()
     return {"ok": True}
+
+
+@router.post("/sensitive-terms/batch-delete")
+def batch_delete_sensitive_terms(body: BatchDeleteRequest, db: Session = Depends(get_db)):
+    if not body.ids:
+        return {"deleted_count": 0}
+    rows = db.query(CustomSensitiveTerm).filter(CustomSensitiveTerm.id.in_(body.ids)).all()
+    for r in rows:
+        db.delete(r)
+    db.commit()
+    return {"deleted_count": len(rows)}
 
 
 @router.get("/settings")

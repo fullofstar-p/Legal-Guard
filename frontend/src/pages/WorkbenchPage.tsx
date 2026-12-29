@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,11 +7,16 @@ import {
   FileCheck2,
   FileText,
   Loader2,
+  RefreshCw,
+  Search,
   ShieldAlert,
   Sparkles,
+  Trash2,
   UploadCloud,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { useFeedback } from '../components/FeedbackProvider';
+import { Pagination } from '../components/Pagination';
 import type { DashboardData, RuleSet, TaskListItem } from '../types';
 
 interface WorkbenchPageProps {
@@ -43,7 +48,16 @@ export function WorkbenchPage({
   onOpenDesensitization,
   onOpenReview,
 }: WorkbenchPageProps) {
+  const { notify, confirm } = useFeedback();
   const [tasks, setTasks] = useState<TaskListItem[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [keyword, setKeyword] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+
   const [selectedRuleSetId, setSelectedRuleSetId] = useState<string>('');
   const [amountStrategy, setAmountStrategy] = useState<'RANGE' | 'STRICT' | 'KEEP'>('RANGE');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -58,24 +72,33 @@ export function WorkbenchPage({
     }
   }, [ruleSets, selectedRuleSetId]);
 
-  const loadTasks = async () => {
+  const loadTasks = useCallback(async () => {
     try {
-      const list = await api.listTasks();
-      setTasks(list);
+      const res = await api.listTasks({
+        page,
+        page_size: pageSize,
+        keyword: keyword.trim() || undefined,
+        status: statusFilter || undefined,
+      });
+      setTasks(res.items);
+      setTotal(res.total);
+      setTotalPages(res.total_pages);
+      if (res.page !== page) setPage(res.page);
     } catch (err) {
       console.error(err);
     }
-  };
+  }, [page, pageSize, keyword, statusFilter]);
 
   useEffect(() => {
     loadTasks();
-    const timer = setInterval(loadTasks, 4000);
+    const timer = setInterval(loadTasks, 5000);
     return () => clearInterval(timer);
-  }, [dashboard?.user.username]);
+  }, [loadTasks, dashboard?.user.username]);
 
   const handleUploadSubmit = async () => {
     if (!selectedFile) {
       setError('请先选择需要审查的合同或方案文件（.docx / .pdf / .txt / .md）');
+      notify('warning', '请先选择待审文件');
       return;
     }
     if (!selectedRuleSetId) {
@@ -86,28 +109,110 @@ export function WorkbenchPage({
     setUploading(true);
     try {
       const res = await api.uploadTask(selectedFile, selectedRuleSetId, amountStrategy);
+      const fname = selectedFile.name;
       setSelectedFile(null);
+      notify('success', '文档解析与本地脱敏完成', `已创建审查任务《${fname}》，请确认脱敏实体后放行`);
       onRefresh();
       onOpenDesensitization(res.task_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '上传解析失败');
+      const msg = err instanceof Error ? err.message : '上传解析失败';
+      setError(msg);
+      notify('error', '文档上传解析失败', msg);
     } finally {
       setUploading(false);
     }
   };
 
-  const handleRunSample = async (sampleKey: string) => {
+  const handleRunSample = async (sampleKey: string, sampleTitle: string) => {
     setError('');
     setSampleLoading(sampleKey);
     try {
       const res = await api.createFromSample(sampleKey, undefined, amountStrategy);
+      notify('success', '演示样本已载入并完成本地脱敏', `《${sampleTitle}》已进入脱敏放行网关`);
       onRefresh();
       onOpenDesensitization(res.task_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '载入样本失败');
+      const msg = err instanceof Error ? err.message : '载入样本失败';
+      setError(msg);
+      notify('error', '载入样本失败', msg);
     } finally {
       setSampleLoading(null);
     }
+  };
+
+  const handleReAuditTask = async (t: TaskListItem) => {
+    const ok = await confirm({
+      title: '确认重新执行双引擎审查？',
+      description: `将保留《${t.file_name}》已确认的脱敏结果，直接按当前最新已发布的合规规则集与模型配置重新并发审查并刷新报告。`,
+      confirmText: '确认重新审查',
+      variant: 'primary',
+    });
+    if (!ok) return;
+    try {
+      await api.reAuditTask(t.id);
+      notify('info', '已启动重新审查', `正在并发核查《${t.file_name}》`);
+      onRefresh();
+      onOpenDesensitization(t.id);
+    } catch (err) {
+      notify('error', '重新审查失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleDeleteTask = async (t: TaskListItem) => {
+    const ok = await confirm({
+      title: '确认删除审查任务？',
+      description: `删除任务《${t.file_name}》将同时清除其审查结论、脱敏映射库与本地暂存原件，此操作不可恢复。`,
+      confirmText: '确认删除',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteTask(t.id);
+      setSelectedTaskIds((prev) => prev.filter((id) => id !== t.id));
+      notify('success', '审查任务已删除', `已移除《${t.file_name}》及相关敏感缓存`);
+      onRefresh();
+      loadTasks();
+    } catch (err) {
+      notify('error', '删除任务失败', err instanceof Error ? err.message : '请稍后重试');
+    }
+  };
+
+  const handleBatchDeleteTasks = async () => {
+    if (selectedTaskIds.length === 0) return;
+    const ok = await confirm({
+      title: `确认批量删除选中的 ${selectedTaskIds.length} 个审查任务？`,
+      description: '将同时永久删除所选任务的审查报告、脱敏映射表及本地暂存文件，此操作不可恢复。',
+      confirmText: `确认删除 (${selectedTaskIds.length})`,
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      const res = await api.batchDeleteTasks(selectedTaskIds);
+      setSelectedTaskIds([]);
+      notify('success', `已批量删除 ${res.deleted_count} 个审查任务`);
+      onRefresh();
+      loadTasks();
+    } catch (err) {
+      notify('error', '批量删除任务失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const allTasksOnPageSelected =
+    tasks.length > 0 && tasks.every((t) => selectedTaskIds.includes(t.id));
+
+  const toggleAllTasksOnPage = () => {
+    if (allTasksOnPageSelected) {
+      const pageIds = new Set(tasks.map((t) => t.id));
+      setSelectedTaskIds((prev) => prev.filter((id) => !pageIds.has(id)));
+    } else {
+      setSelectedTaskIds((prev) => Array.from(new Set([...prev, ...tasks.map((t) => t.id)])));
+    }
+  };
+
+  const toggleTaskSelect = (id: string) => {
+    setSelectedTaskIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
   };
 
   const selectedRuleSet = ruleSets.find((r) => r.id === selectedRuleSetId);
@@ -344,7 +449,7 @@ export function WorkbenchPage({
                     <div className="text-xs font-semibold text-slate-900 truncate">{sample.title}</div>
                     <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">{sample.desc}</p>
                     <button
-                      onClick={() => handleRunSample(sample.key)}
+                      onClick={() => handleRunSample(sample.key, sample.title)}
                       disabled={sampleLoading !== null}
                       className="mt-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-800"
                     >
@@ -368,25 +473,87 @@ export function WorkbenchPage({
         </div>
       </div>
 
-      {/* Recent Audit Tasks Table */}
+      {/* Recent Audit Tasks Table with Search + Status Filter + Server Pagination */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">最近审查任务</h2>
-          <span className="text-xs text-slate-500">
-            {dashboard?.user.role === 'BUSINESS' ? '仅显示您本人提交的审查任务（RBAC 隔离）' : '法务/管理员全局视图'}
-          </span>
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">审查任务列表</h2>
+            <span className="text-xs text-slate-500">
+              {dashboard?.user.role === 'BUSINESS'
+                ? '仅显示您本人提交的审查任务（RBAC 隔离）'
+                : '法务/管理员全局视图'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedTaskIds.length > 0 && (
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-xs">
+                <span className="text-rose-800 font-medium">已选 {selectedTaskIds.length} 项</span>
+                <button
+                  onClick={handleBatchDeleteTasks}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  批量删除
+                </button>
+                <button
+                  onClick={() => setSelectedTaskIds([])}
+                  className="text-rose-700 hover:underline"
+                >
+                  取消
+                </button>
+              </div>
+            )}
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="按文档名搜索..."
+                className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 text-xs w-48 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              <option value="">全部状态</option>
+              <option value="AWAITING_CONFIRM">待脱敏确认</option>
+              <option value="AUDITING">AI 审查中</option>
+              <option value="COMPLETED">已完成</option>
+              <option value="FAILED">执行失败</option>
+            </select>
+          </div>
         </div>
 
         {tasks.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-400">
-            暂无审查记录，请上传文档或点击右侧「一键体验内置真实样本」开始首次审查。
+            {keyword || statusFilter
+              ? '未找到匹配条件的审查任务。'
+              : '暂无审查记录，请上传文档或点击右侧「一键体验内置真实样本」开始首次审查。'}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
-                  <th className="py-3 px-5 font-medium">文档名称</th>
+                  <th className="py-3 pl-5 pr-2 w-10">
+                    <input
+                      type="checkbox"
+                      checked={allTasksOnPageSelected}
+                      onChange={toggleAllTasksOnPage}
+                      className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                    />
+                  </th>
+                  <th className="py-3 px-3 font-medium">文档名称</th>
                   <th className="py-3 px-4 font-medium">类型与立场</th>
                   <th className="py-3 px-4 font-medium">当前状态</th>
                   <th className="py-3 px-4 font-medium">风险概览</th>
@@ -396,8 +563,21 @@ export function WorkbenchPage({
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {tasks.map((t) => (
-                  <tr key={t.id} className="hover:bg-slate-50/70">
-                    <td className="py-3.5 px-5">
+                  <tr
+                    key={t.id}
+                    className={`hover:bg-slate-50/70 ${
+                      selectedTaskIds.includes(t.id) ? 'bg-blue-50/40' : ''
+                    }`}
+                  >
+                    <td className="py-3.5 pl-5 pr-2">
+                      <input
+                        type="checkbox"
+                        checked={selectedTaskIds.includes(t.id)}
+                        onChange={() => toggleTaskSelect(t.id)}
+                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                      />
+                    </td>
+                    <td className="py-3.5 px-3">
                       <div className="font-medium text-slate-900 flex items-center gap-2">
                         <FileText className="w-4 h-4 text-slate-400 shrink-0" />
                         <span className="truncate max-w-xs">{t.file_name}</span>
@@ -472,30 +652,49 @@ export function WorkbenchPage({
                       {t.created_at ? new Date(t.created_at).toLocaleString('zh-CN') : '—'}
                     </td>
                     <td className="py-3.5 px-5 text-right">
-                      {t.status === 'AWAITING_CONFIRM' && (
+                      <div className="inline-flex items-center gap-2">
+                        {t.status === 'AWAITING_CONFIRM' && (
+                          <button
+                            onClick={() => onOpenDesensitization(t.id)}
+                            className="text-xs font-medium text-amber-700 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3 py-1.5 rounded-lg"
+                          >
+                            去确认脱敏
+                          </button>
+                        )}
+                        {t.status === 'AUDITING' && (
+                          <button
+                            onClick={() => onOpenDesensitization(t.id)}
+                            className="text-xs font-medium text-blue-700 hover:text-blue-900 px-3 py-1.5"
+                          >
+                            查看进度
+                          </button>
+                        )}
+                        {t.status === 'COMPLETED' && (
+                          <button
+                            onClick={() => onOpenReview(t.id)}
+                            className="text-xs font-medium text-blue-700 hover:text-white bg-blue-50 hover:bg-blue-600 border border-blue-200 px-3 py-1.5 rounded-lg transition-colors"
+                          >
+                            进入双栏审阅台
+                          </button>
+                        )}
+                        {(t.status === 'COMPLETED' || t.status === 'FAILED') && (
+                          <button
+                            onClick={() => handleReAuditTask(t)}
+                            title="按最新规则与模型重新审查"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            重审
+                          </button>
+                        )}
                         <button
-                          onClick={() => onOpenDesensitization(t.id)}
-                          className="text-xs font-medium text-amber-700 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3 py-1.5 rounded-lg"
+                          onClick={() => handleDeleteTask(t)}
+                          title="删除审查任务"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                         >
-                          去确认脱敏
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
-                      )}
-                      {t.status === 'AUDITING' && (
-                        <button
-                          onClick={() => onOpenDesensitization(t.id)}
-                          className="text-xs font-medium text-blue-700 hover:text-blue-900 px-3 py-1.5"
-                        >
-                          查看进度
-                        </button>
-                      )}
-                      {t.status === 'COMPLETED' && (
-                        <button
-                          onClick={() => onOpenReview(t.id)}
-                          className="text-xs font-medium text-blue-700 hover:text-white bg-blue-50 hover:bg-blue-600 border border-blue-200 px-3 py-1.5 rounded-lg transition-colors"
-                        >
-                          进入双栏审阅台
-                        </button>
-                      )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -503,6 +702,19 @@ export function WorkbenchPage({
             </table>
           </div>
         )}
+
+        <Pagination
+          page={page}
+          pageSize={pageSize}
+          total={total}
+          totalPages={totalPages}
+          pageSizeOptions={[5, 10, 20, 50]}
+          onPageChange={setPage}
+          onPageSizeChange={(sz) => {
+            setPageSize(sz);
+            setPage(1);
+          }}
+        />
       </div>
     </div>
   );

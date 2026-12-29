@@ -1,3 +1,11 @@
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
 export interface UserInfo {
   id: string;
   username: string;
@@ -16,6 +24,7 @@ export interface RuleSet {
   is_active: boolean;
   rule_count: number;
   published_count: number;
+  draft_count?: number;
 }
 
 export interface ComplianceRule {
@@ -193,6 +202,43 @@ export interface KBDocumentItem {
     chunk_index: number;
     section_title: string;
     content: string;
+    char_count: number;
+    embedding_dim: number;
+  }>;
+}
+
+export interface KBChunkNeighbor {
+  id: string;
+  chunk_index: number;
+  section_title: string;
+  snippet: string;
+}
+
+export interface KBChunkDetail {
+  id: string;
+  kb_document_id: string;
+  document_title: string;
+  source_filename: string;
+  doc_type: string;
+  uploaded_by: string;
+  chunk_index: number;
+  position_1based: number;
+  total_chunks: number;
+  section_title: string;
+  content: string;
+  char_count: number;
+  embedding_dim: number;
+  embedding_norm: number;
+  embedding_preview: number[];
+  top_tokens: string[];
+  created_at: string | null;
+  prev_chunk: KBChunkNeighbor | null;
+  next_chunk: KBChunkNeighbor | null;
+  linked_rules: Array<{
+    id: string;
+    rule_code: string;
+    title: string;
+    default_severity: string;
   }>;
 }
 

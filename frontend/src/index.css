@@ -23,3 +23,58 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
 }
+
+@keyframes legalguard-focus-flash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(225, 29, 72, 0.45);
+    transform: scale(1.008);
+  }
+  45% {
+    box-shadow: 0 0 0 8px rgba(225, 29, 72, 0.14);
+    transform: scale(1.003);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(225, 29, 72, 0);
+    transform: scale(1);
+  }
+}
+
+@keyframes legalguard-focus-flash-amber {
+  0% {
+    box-shadow: 0 0 0 0 rgba(217, 119, 6, 0.45);
+    transform: scale(1.008);
+  }
+  45% {
+    box-shadow: 0 0 0 8px rgba(217, 119, 6, 0.15);
+    transform: scale(1.003);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(217, 119, 6, 0);
+    transform: scale(1);
+  }
+}
+
+@keyframes legalguard-focus-flash-emerald {
+  0% {
+    box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.4);
+    transform: scale(1.008);
+  }
+  45% {
+    box-shadow: 0 0 0 8px rgba(5, 150, 105, 0.14);
+    transform: scale(1.003);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(5, 150, 105, 0);
+    transform: scale(1);
+  }
+}
+
+.animate-focus-rose {
+  animation: legalguard-focus-flash 1.1s ease-out;
+}
+.animate-focus-amber {
+  animation: legalguard-focus-flash-amber 1.1s ease-out;
+}
+.animate-focus-emerald {
+  animation: legalguard-focus-flash-emerald 1.1s ease-out;
+}

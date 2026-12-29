@@ -3,8 +3,10 @@ import type {
   DashboardData,
   DesensitizationPreview,
   DetectedEntity,
+  KBChunkDetail,
   KBDocumentItem,
   OutboundLogItem,
+  PaginatedResponse,
   ReviewWorkspaceData,
   RuleSet,
   SystemSettingsData,
@@ -45,7 +47,22 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 export const api = {
   // Dashboard & Tasks
   getDashboard: () => request<DashboardData>('/api/tasks/dashboard'),
-  listTasks: () => request<TaskListItem[]>('/api/tasks'),
+  listTasks: (params: { page?: number; page_size?: number; keyword?: string; status?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    if (params.status) sp.set('status', params.status);
+    const qs = sp.toString();
+    return request<PaginatedResponse<TaskListItem>>(`/api/tasks${qs ? `?${qs}` : ''}`);
+  },
+  deleteTask: (taskId: string) =>
+    request<{ ok: boolean }>(`/api/tasks/${taskId}`, { method: 'DELETE' }),
+  batchDeleteTasks: (ids: string[]) =>
+    request<{ deleted_count: number }>('/api/tasks/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   uploadTask: (file: File, ruleSetId: string, amountStrategy: string) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -85,6 +102,10 @@ export const api = {
     request<{ task_id: string; status: string }>(`/api/tasks/${taskId}/confirm-and-audit`, {
       method: 'POST',
     }),
+  reAuditTask: (taskId: string) =>
+    request<{ task_id: string; status: string }>(`/api/tasks/${taskId}/re-audit`, {
+      method: 'POST',
+    }),
   getTaskStatus: (taskId: string) =>
     request<{
       id: string;
@@ -115,7 +136,30 @@ export const api = {
 
   // Knowledge Base & Rule Sets
   listRuleSets: () => request<RuleSet[]>('/api/kb/rule-sets'),
-  listRules: (ruleSetId: string) => request<ComplianceRule[]>(`/api/kb/rule-sets/${ruleSetId}/rules`),
+  createRuleSet: (payload: {
+    name: string;
+    description: string;
+    doc_type: string;
+    party_stance: string;
+    version: string;
+  }) =>
+    request<{ id: string; name: string }>('/api/kb/rule-sets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listRules: (
+    ruleSetId: string,
+    params: { page?: number; page_size?: number; keyword?: string } = {}
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    const qs = sp.toString();
+    return request<PaginatedResponse<ComplianceRule>>(
+      `/api/kb/rule-sets/${ruleSetId}/rules${qs ? `?${qs}` : ''}`
+    );
+  },
   createRule: (
     ruleSetId: string,
     payload: {
@@ -141,7 +185,55 @@ export const api = {
     }),
   deleteRule: (ruleId: string) =>
     request<{ ok: boolean }>(`/api/kb/rules/${ruleId}`, { method: 'DELETE' }),
-  listKBDocuments: () => request<KBDocumentItem[]>('/api/kb/documents'),
+  batchDeleteRules: (ids: string[]) =>
+    request<{ deleted_count: number }>('/api/kb/rules/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  listKBDocuments: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    const qs = sp.toString();
+    return request<PaginatedResponse<KBDocumentItem>>(`/api/kb/documents${qs ? `?${qs}` : ''}`);
+  },
+  getKBChunkDetail: (chunkId: string) => request<KBChunkDetail>(`/api/kb/chunks/${chunkId}`),
+  updateKBChunk: (chunkId: string, payload: { section_title?: string; content?: string }) =>
+    request<KBChunkDetail>(`/api/kb/chunks/${chunkId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteKBChunk: (chunkId: string) =>
+    request<{ ok: boolean }>(`/api/kb/chunks/${chunkId}`, { method: 'DELETE' }),
+  batchDeleteKBChunks: (ids: string[]) =>
+    request<{ deleted_count: number }>('/api/kb/chunks/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  deleteKBDocument: (docId: string) =>
+    request<{ ok: boolean }>(`/api/kb/documents/${docId}`, { method: 'DELETE' }),
+  batchDeleteKBDocuments: (ids: string[]) =>
+    request<{ deleted_count: number }>('/api/kb/documents/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  extractRulesFromDocument: (docId: string, ruleSetId: string, maxRules = 12) =>
+    request<{
+      extracted_count: number;
+      mode: 'LIVE_LLM' | 'LOCAL_EXTRACTOR';
+      rule_set_id: string;
+      rule_set_name: string;
+      rules: Array<{ id: string; rule_code: string; title: string; status: string }>;
+    }>(`/api/kb/documents/${docId}/extract-rules`, {
+      method: 'POST',
+      body: JSON.stringify({ rule_set_id: ruleSetId, max_rules: maxRules }),
+    }),
+  batchPublishRules: (ruleSetId: string, ruleIds?: string[]) =>
+    request<{ published_count: number }>(`/api/kb/rule-sets/${ruleSetId}/rules/batch-publish`, {
+      method: 'POST',
+      body: JSON.stringify({ rule_ids: ruleIds || null }),
+    }),
   uploadKBDocument: (file: File, title: string, docType: string) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -165,9 +257,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ query, top_k: topK }),
     }),
-  listExceptions: () =>
-    request<
-      Array<{
+  listExceptions: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    const qs = sp.toString();
+    return request<
+      PaginatedResponse<{
         id: string;
         rule_id: string;
         rule_code: string;
@@ -177,17 +274,38 @@ export const api = {
         created_by: string;
         created_at: string | null;
       }>
-    >('/api/kb/exceptions'),
+    >(`/api/kb/exceptions${qs ? `?${qs}` : ''}`);
+  },
   deleteException: (id: string) =>
     request<{ ok: boolean }>(`/api/kb/exceptions/${id}`, { method: 'DELETE' }),
+  batchDeleteExceptions: (ids: string[]) =>
+    request<{ deleted_count: number }>('/api/kb/exceptions/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
 
   // Governance & Settings
   listUsers: () => request<UserInfo[]>('/api/governance/users'),
-  listOutboundLogs: () => request<OutboundLogItem[]>('/api/governance/outbound-logs'),
-  listSensitiveTerms: () =>
-    request<Array<{ id: string; term: string; entity_type: string; is_whitelist: boolean }>>(
-      '/api/governance/sensitive-terms'
-    ),
+  listOutboundLogs: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    const qs = sp.toString();
+    return request<PaginatedResponse<OutboundLogItem>>(
+      `/api/governance/outbound-logs${qs ? `?${qs}` : ''}`
+    );
+  },
+  listSensitiveTerms: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    if (params.keyword) sp.set('keyword', params.keyword);
+    const qs = sp.toString();
+    return request<
+      PaginatedResponse<{ id: string; term: string; entity_type: string; is_whitelist: boolean }>
+    >(`/api/governance/sensitive-terms${qs ? `?${qs}` : ''}`);
+  },
   addSensitiveTerm: (term: string, entityType: string, isWhitelist: boolean) =>
     request<{ id: string }>('/api/governance/sensitive-terms', {
       method: 'POST',
@@ -195,6 +313,11 @@ export const api = {
     }),
   deleteSensitiveTerm: (id: string) =>
     request<{ ok: boolean }>(`/api/governance/sensitive-terms/${id}`, { method: 'DELETE' }),
+  batchDeleteSensitiveTerms: (ids: string[]) =>
+    request<{ deleted_count: number }>('/api/governance/sensitive-terms/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   getSettings: () => request<SystemSettingsData>('/api/governance/settings'),
   updateSettings: (payload: Record<string, unknown>) =>
     request<SystemSettingsData>('/api/governance/settings', {

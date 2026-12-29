@@ -1,5 +1,14 @@
+import os
+import tempfile
 import zipfile
 from pathlib import Path
+
+# Isolate automated tests from the user's local dev SQLite DB and API keys
+_TEST_DIR = Path(tempfile.mkdtemp(prefix="legalguard_test_"))
+os.environ["DATABASE_URL"] = f"sqlite:///{(_TEST_DIR / 'test.db').as_posix()}"
+os.environ["DATA_DIR"] = str(_TEST_DIR / "data")
+os.environ["LLM_API_KEY"] = ""
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -34,8 +43,8 @@ def test_desensitization_preserves_thresholds_and_restores():
 
 def test_confidence_anti_hallucination_breaker():
     blocks = [("b1", "乙方承诺提供6个月免费质保服务。")]
-    # Fabricated quote must trigger circuit breaker (<= 0.45 and downgraded to UNCERTAIN)
-    score, level, adj_status, _, bd = compute_confidence(
+    # Fabricated quote must trigger circuit breaker (<= 0.45, UNCERTAIN, and block_id=None)
+    score, level, adj_status, bad_bid, bd = compute_confidence(
         status="NON_COMPLIANT",
         check_type="THRESHOLD_CHECK",
         quoted_text="这是一句大模型完全凭空捏造的不存在的合同条款",
@@ -47,6 +56,23 @@ def test_confidence_anti_hallucination_breaker():
     assert score <= 0.45
     assert level == "LOW"
     assert adj_status == "UNCERTAIN"
+    assert bad_bid is None
+
+    # Short unrelated earlier block must NOT steal the anchor via reverse substring match
+    noisy_blocks = [
+        ("b_short", "甲方"),
+        ("b_real", "如甲方逾期支付合同款项，甲方违约金最高可达合同总金额的35%。"),
+    ]
+    score_n, _, _, bid_n, _ = compute_confidence(
+        status="NON_COMPLIANT",
+        check_type="THRESHOLD_CHECK",
+        quoted_text="如甲方逾期支付合同款项，甲方违约金最高可达合同总金额的 35%。",
+        candidate_blocks=noisy_blocks,
+        verifier_verdict="AGREED",
+        llm_rubric="EXACT_TEXT_MATCH",
+    )
+    assert bid_n == "b_real"
+    assert score_n >= 0.90
 
     # Real anchored quote should get high confidence
     score2, level2, adj_status2, bid2, bd2 = compute_confidence(
@@ -144,10 +170,12 @@ def test_end_to_end_sample_contract_audit_and_native_docx_comments():
             assert "审查结论概览" in rep_xml
         tmp_rep.unlink(missing_ok=True)
 
-        # 9. Verify outbound audit log recorded
-        logs_res = client.get("/api/governance/outbound-logs")
+        # 9. Verify outbound audit log recorded (paginated)
+        logs_res = client.get("/api/governance/outbound-logs?page=1&page_size=5")
         assert logs_res.status_code == 200
-        assert len(logs_res.json()) >= 1
+        logs_body = logs_res.json()
+        assert logs_body["total"] >= 1
+        assert len(logs_body["items"]) >= 1
 
 
 def test_tech_proposal_sample_audit():
@@ -171,3 +199,91 @@ def test_tech_proposal_sample_audit():
         assert rev["counts"]["missing"] >= 1
         assert rev["counts"]["uncertain"] >= 1
         assert rev["counts"]["compliant"] >= 1
+
+
+def test_kb_chunk_detail_and_revectorize():
+    with TestClient(app) as client:
+        docs_res = client.get("/api/kb/documents?page=1&page_size=5")
+        assert docs_res.status_code == 200
+        docs_body = docs_res.json()
+        assert docs_body["total"] >= 1
+        docs = docs_body["items"]
+        first_chunk_id = docs[0]["chunks"][0]["id"]
+
+        detail_res = client.get(f"/api/kb/chunks/{first_chunk_id}")
+        assert detail_res.status_code == 200
+        detail = detail_res.json()
+        assert detail["embedding_dim"] == 128
+        assert detail["char_count"] > 10
+        assert len(detail["top_tokens"]) >= 1
+        assert detail["total_chunks"] >= 1
+
+        # Verify task list pagination
+        tasks_res = client.get("/api/tasks?page=1&page_size=5")
+        assert tasks_res.status_code == 200
+        tasks_body = tasks_res.json()
+        assert "items" in tasks_body and "total" in tasks_body and "total_pages" in tasks_body
+
+
+def test_p0_policy_rule_extraction_batch_publish_and_re_audit():
+    with TestClient(app) as client:
+        # 1. Create a fresh rule set and extract rules from seeded policy doc
+        rs_res = client.post(
+            "/api/kb/rule-sets",
+            json={
+                "name": "AI提炼测试规则集",
+                "description": "验证从制度文档自动提炼草稿与批量发布",
+                "doc_type": "PURCHASE",
+                "party_stance": "PARTY_A",
+                "version": "v1.0",
+            },
+        )
+        assert rs_res.status_code == 200
+        new_rs_id = rs_res.json()["id"]
+
+        docs = client.get("/api/kb/documents?page=1&page_size=5").json()["items"]
+        assert len(docs) >= 1
+        doc_id = docs[0]["id"]
+
+        ext_res = client.post(
+            f"/api/kb/documents/{doc_id}/extract-rules",
+            json={"rule_set_id": new_rs_id, "max_rules": 10},
+        )
+        assert ext_res.status_code == 200
+        ext_data = ext_res.json()
+        assert ext_data["extracted_count"] >= 3
+        assert all(r["status"] == "DRAFT" for r in ext_data["rules"])
+
+        # 2. Batch publish all extracted drafts
+        pub_res = client.post(
+            f"/api/kb/rule-sets/{new_rs_id}/rules/batch-publish",
+            json={},
+        )
+        assert pub_res.status_code == 200
+        assert pub_res.json()["published_count"] == ext_data["extracted_count"]
+
+        # 3. Verify re-audit endpoint works cleanly on an existing approved task
+        tasks = client.get("/api/tasks?page=1&page_size=5").json()["items"]
+        completed_task = next((t for t in tasks if t["status"] == "COMPLETED"), None)
+        assert completed_task is not None
+        re_res = client.post(f"/api/tasks/{completed_task['id']}/re-audit")
+        assert re_res.status_code == 200
+        rev_after = client.get(f"/api/tasks/{completed_task['id']}/review")
+        assert rev_after.status_code == 200
+        assert rev_after.json()["task"]["status"] == "COMPLETED"
+
+        # 4. Verify batch delete endpoints (rules, sensitive terms, tasks)
+        rule_ids = [r["id"] for r in ext_data["rules"][:2]]
+        bd_rules = client.post("/api/kb/rules/batch-delete", json={"ids": rule_ids})
+        assert bd_rules.status_code == 200
+        assert bd_rules.json()["deleted_count"] == len(rule_ids)
+
+        t1 = client.post("/api/governance/sensitive-terms", json={"term": "批量测试词A", "entity_type": "CUSTOM", "is_whitelist": False}).json()["id"]
+        t2 = client.post("/api/governance/sensitive-terms", json={"term": "批量测试词B", "entity_type": "CUSTOM", "is_whitelist": False}).json()["id"]
+        bd_terms = client.post("/api/governance/sensitive-terms/batch-delete", json={"ids": [t1, t2]})
+        assert bd_terms.status_code == 200
+        assert bd_terms.json()["deleted_count"] == 2
+
+        bd_tasks = client.post("/api/tasks/batch-delete", json={"ids": [completed_task["id"]]})
+        assert bd_tasks.status_code == 200
+        assert bd_tasks.json()["deleted_count"] == 1

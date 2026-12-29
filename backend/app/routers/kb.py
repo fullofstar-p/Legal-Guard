@@ -1,14 +1,18 @@
+from collections import Counter
 import json
+import math
 from pathlib import Path
 import shutil
 from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
+from app.pagination import paginate_query
 from app.models import (
     ComplianceRule,
     KBChunk,
@@ -17,9 +21,19 @@ from app.models import (
     RuleSet,
     User,
 )
-from app.schemas import KBSearchRequest, RuleCreate, RuleSetCreate, RuleUpdate
+from app.schemas import (
+    BatchDeleteRequest,
+    BatchPublishRulesRequest,
+    ExtractRulesRequest,
+    KBChunkUpdate,
+    KBSearchRequest,
+    RuleCreate,
+    RuleSetCreate,
+    RuleUpdate,
+)
 from app.services.parser import parse_document
-from app.services.retriever import compute_local_embedding, hybrid_rank
+from app.services.retriever import compute_local_embedding, hybrid_rank, tokenize_zh
+from app.services.rule_extractor import extract_rules_from_kb_document
 
 router = APIRouter(prefix="/api/kb", tags=["Knowledge Base & Rules"])
 
@@ -53,6 +67,7 @@ def list_rule_sets(db: Session = Depends(get_db)):
                 "is_active": rs.is_active,
                 "rule_count": rule_count,
                 "published_count": published_count,
+                "draft_count": max(0, rule_count - published_count),
             }
         )
     return out
@@ -80,13 +95,25 @@ def create_rule_set(
 
 
 @router.get("/rule-sets/{rule_set_id}/rules")
-def list_rules(rule_set_id: str, db: Session = Depends(get_db)):
-    rules = (
-        db.query(ComplianceRule)
-        .filter(ComplianceRule.rule_set_id == rule_set_id)
-        .order_by(ComplianceRule.rule_code.asc())
-        .all()
-    )
+def list_rules(
+    rule_set_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    keyword: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    q = db.query(ComplianceRule).filter(ComplianceRule.rule_set_id == rule_set_id)
+    if keyword.strip():
+        kw = f"%{keyword.strip()}%"
+        q = q.filter(
+            or_(
+                ComplianceRule.rule_code.ilike(kw),
+                ComplianceRule.title.ilike(kw),
+                ComplianceRule.category.ilike(kw),
+                ComplianceRule.standard_desc.ilike(kw),
+            )
+        )
+    rules, meta = paginate_query(q.order_by(ComplianceRule.rule_code.asc()), page=page, page_size=page_size)
     out = []
     for r in rules:
         exc_count = db.query(RuleFeedbackExample).filter(RuleFeedbackExample.rule_id == r.id).count()
@@ -109,7 +136,7 @@ def list_rules(rule_set_id: str, db: Session = Depends(get_db)):
                 "status": r.status,
             }
         )
-    return out
+    return {"items": out, **meta}
 
 
 @router.post("/rule-sets/{rule_set_id}/rules")
@@ -180,9 +207,34 @@ def delete_rule(
     return {"ok": True}
 
 
+@router.post("/rules/batch-delete")
+def batch_delete_rules(
+    body: BatchDeleteRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    if not body.ids:
+        return {"deleted_count": 0}
+    rows = db.query(ComplianceRule).filter(ComplianceRule.id.in_(body.ids)).all()
+    for r in rows:
+        db.delete(r)
+    db.commit()
+    return {"deleted_count": len(rows)}
+
+
 @router.get("/documents")
-def list_kb_documents(db: Session = Depends(get_db)):
-    docs = db.query(KBDocument).order_by(KBDocument.created_at.desc()).all()
+def list_kb_documents(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(5, ge=1, le=50),
+    keyword: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    q = db.query(KBDocument)
+    if keyword.strip():
+        kw = f"%{keyword.strip()}%"
+        q = q.filter(or_(KBDocument.title.ilike(kw), KBDocument.source_filename.ilike(kw)))
+    docs, meta = paginate_query(q.order_by(KBDocument.created_at.desc()), page=page, page_size=page_size)
     out = []
     for d in docs:
         chunks = (
@@ -206,12 +258,239 @@ def list_kb_documents(db: Session = Depends(get_db)):
                         "chunk_index": c.chunk_index,
                         "section_title": c.section_title,
                         "content": c.content,
+                        "char_count": len(c.content or ""),
+                        "embedding_dim": len(json.loads(c.embedding_json or "[]")),
                     }
                     for c in chunks
                 ],
             }
         )
-    return out
+    return {"items": out, **meta}
+
+
+@router.get("/chunks/{chunk_id}")
+def get_kb_chunk_detail(chunk_id: str, db: Session = Depends(get_db)):
+    chunk = db.get(KBChunk, chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="切片不存在")
+
+    doc = db.get(KBDocument, chunk.kb_document_id)
+    siblings = (
+        db.query(KBChunk)
+        .filter(KBChunk.kb_document_id == chunk.kb_document_id)
+        .order_by(KBChunk.chunk_index.asc())
+        .all()
+    )
+    cur_pos = next((i for i, s in enumerate(siblings) if s.id == chunk.id), -1)
+    prev_chunk = siblings[cur_pos - 1] if cur_pos > 0 else None
+    next_chunk = siblings[cur_pos + 1] if 0 <= cur_pos < len(siblings) - 1 else None
+
+    try:
+        emb = json.loads(chunk.embedding_json or "[]")
+    except Exception:
+        emb = []
+    emb_norm = round(math.sqrt(sum(float(v) * float(v) for v in emb)), 4) if emb else 0.0
+
+    # Top indexed multi-char tokens for transparent BM25 inspection
+    tokens = [t for t in tokenize_zh(f"{chunk.section_title} {chunk.content}") if len(t) >= 2]
+    top_tokens = [tok for tok, _ in Counter(tokens).most_common(12)]
+
+    # Linked ComplianceRules referencing this chunk
+    linked_rules = []
+    for r in db.query(ComplianceRule).all():
+        try:
+            ids = json.loads(r.source_chunk_ids_json or "[]")
+        except Exception:
+            ids = []
+        if chunk.id in ids:
+            linked_rules.append(
+                {
+                    "id": r.id,
+                    "rule_code": r.rule_code,
+                    "title": r.title,
+                    "default_severity": r.default_severity,
+                }
+            )
+
+    return {
+        "id": chunk.id,
+        "kb_document_id": chunk.kb_document_id,
+        "document_title": doc.title if doc else "",
+        "source_filename": doc.source_filename if doc else "",
+        "doc_type": doc.doc_type if doc else "",
+        "uploaded_by": doc.uploaded_by if doc else "",
+        "chunk_index": chunk.chunk_index,
+        "position_1based": cur_pos + 1 if cur_pos >= 0 else chunk.chunk_index + 1,
+        "total_chunks": len(siblings),
+        "section_title": chunk.section_title,
+        "content": chunk.content,
+        "char_count": len(chunk.content or ""),
+        "embedding_dim": len(emb),
+        "embedding_norm": emb_norm,
+        "embedding_preview": emb[:10],
+        "top_tokens": top_tokens,
+        "created_at": chunk.created_at.isoformat() if chunk.created_at else None,
+        "prev_chunk": (
+            {
+                "id": prev_chunk.id,
+                "chunk_index": prev_chunk.chunk_index,
+                "section_title": prev_chunk.section_title,
+                "snippet": prev_chunk.content[:90],
+            }
+            if prev_chunk
+            else None
+        ),
+        "next_chunk": (
+            {
+                "id": next_chunk.id,
+                "chunk_index": next_chunk.chunk_index,
+                "section_title": next_chunk.section_title,
+                "snippet": next_chunk.content[:90],
+            }
+            if next_chunk
+            else None
+        ),
+        "linked_rules": linked_rules,
+    }
+
+
+@router.put("/chunks/{chunk_id}")
+def update_kb_chunk(
+    chunk_id: str,
+    body: KBChunkUpdate,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    chunk = db.get(KBChunk, chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="切片不存在")
+
+    if body.section_title is not None:
+        chunk.section_title = body.section_title.strip()
+    if body.content is not None:
+        new_content = body.content.strip()
+        if not new_content:
+            raise HTTPException(status_code=400, detail="切片正文不能为空")
+        chunk.content = new_content
+
+    # Recompute local embedding vector immediately after edit
+    emb = compute_local_embedding(f"{chunk.section_title} {chunk.content}")
+    chunk.embedding_json = json.dumps(emb)
+    db.commit()
+    return get_kb_chunk_detail(chunk_id, db)
+
+
+@router.delete("/chunks/{chunk_id}")
+def delete_kb_chunk(
+    chunk_id: str,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    chunk = db.get(KBChunk, chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="切片不存在")
+    doc = db.get(KBDocument, chunk.kb_document_id)
+    db.delete(chunk)
+    db.flush()
+    if doc:
+        doc.chunk_count = db.query(KBChunk).filter(KBChunk.kb_document_id == doc.id).count()
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/chunks/batch-delete")
+def batch_delete_kb_chunks(
+    body: BatchDeleteRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    if not body.ids:
+        return {"deleted_count": 0}
+    chunks = db.query(KBChunk).filter(KBChunk.id.in_(body.ids)).all()
+    affected_doc_ids = {c.kb_document_id for c in chunks}
+    for c in chunks:
+        db.delete(c)
+    db.flush()
+    for did in affected_doc_ids:
+        doc = db.get(KBDocument, did)
+        if doc:
+            doc.chunk_count = db.query(KBChunk).filter(KBChunk.kb_document_id == did).count()
+    db.commit()
+    return {"deleted_count": len(chunks)}
+
+
+@router.post("/documents/batch-delete")
+def batch_delete_kb_documents(
+    body: BatchDeleteRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    if not body.ids:
+        return {"deleted_count": 0}
+    docs = db.query(KBDocument).filter(KBDocument.id.in_(body.ids)).all()
+    for d in docs:
+        db.delete(d)
+    db.commit()
+    return {"deleted_count": len(docs)}
+
+
+@router.post("/rule-sets/{rule_set_id}/rules/batch-publish")
+def batch_publish_rules(
+    rule_set_id: str,
+    body: BatchPublishRulesRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    q = db.query(ComplianceRule).filter(
+        ComplianceRule.rule_set_id == rule_set_id,
+        ComplianceRule.status == "DRAFT",
+    )
+    if body.rule_ids:
+        q = q.filter(ComplianceRule.id.in_(body.rule_ids))
+    drafts = q.all()
+    for r in drafts:
+        r.status = "PUBLISHED"
+    db.commit()
+    return {"published_count": len(drafts)}
+
+
+@router.post("/documents/{doc_id}/extract-rules")
+def extract_rules_from_document(
+    doc_id: str,
+    body: ExtractRulesRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    try:
+        return extract_rules_from_kb_document(
+            db,
+            doc_id=doc_id,
+            rule_set_id=body.rule_set_id,
+            max_rules=max(1, min(30, body.max_rules)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.delete("/documents/{doc_id}")
+def delete_kb_document(
+    doc_id: str,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    doc = db.get(KBDocument, doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="制度文档不存在")
+    db.delete(doc)
+    db.commit()
+    return {"ok": True}
 
 
 @router.post("/documents/upload")
@@ -305,10 +584,19 @@ def search_kb_chunks(body: KBSearchRequest, db: Session = Depends(get_db)):
 
 
 @router.get("/exceptions")
-def list_exceptions(db: Session = Depends(get_db)):
-    rows = db.query(RuleFeedbackExample).order_by(RuleFeedbackExample.created_at.desc()).all()
+def list_exceptions(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    keyword: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    q = db.query(RuleFeedbackExample)
+    if keyword.strip():
+        kw = f"%{keyword.strip()}%"
+        q = q.filter(or_(RuleFeedbackExample.quoted_text.ilike(kw), RuleFeedbackExample.reason.ilike(kw)))
+    rows, meta = paginate_query(q.order_by(RuleFeedbackExample.created_at.desc()), page=page, page_size=page_size)
     rule_map = {r.id: (r.rule_code, r.title) for r in db.query(ComplianceRule).all()}
-    return [
+    items = [
         {
             "id": e.id,
             "rule_id": e.rule_id,
@@ -321,6 +609,7 @@ def list_exceptions(db: Session = Depends(get_db)):
         }
         for e in rows
     ]
+    return {"items": items, **meta}
 
 
 @router.delete("/exceptions/{example_id}")
@@ -336,3 +625,19 @@ def delete_exception(
     db.delete(ex)
     db.commit()
     return {"ok": True}
+
+
+@router.post("/exceptions/batch-delete")
+def batch_delete_exceptions(
+    body: BatchDeleteRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    _require_editor_role(db, x_user)
+    if not body.ids:
+        return {"deleted_count": 0}
+    rows = db.query(RuleFeedbackExample).filter(RuleFeedbackExample.id.in_(body.ids)).all()
+    for r in rows:
+        db.delete(r)
+    db.commit()
+    return {"deleted_count": len(rows)}

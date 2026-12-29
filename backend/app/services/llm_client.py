@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import json
 import re
 import time
-from typing import Dict, Optional, Tuple
+from typing import Optional
 import httpx
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ class LLMRuntimeConfig:
     verifier_model: str
     fast_model: str
     timeout_seconds: int
+    max_concurrency: int
 
 
 @dataclass
@@ -28,6 +29,11 @@ class LLMResponse:
     prompt_tokens: int
     completion_tokens: int
     latency_ms: int
+    stage: str
+    sent_payload: str
+
+
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 def load_llm_config(db: Session) -> LLMRuntimeConfig:
@@ -39,6 +45,7 @@ def load_llm_config(db: Session) -> LLMRuntimeConfig:
         verifier_model=rows.get("llm_verifier_model", settings.llm_verifier_model).strip(),
         fast_model=rows.get("llm_fast_model", settings.llm_fast_model).strip(),
         timeout_seconds=int(rows.get("llm_timeout_seconds", str(settings.llm_timeout_seconds)) or 60),
+        max_concurrency=max(1, min(8, int(rows.get("llm_max_concurrency", str(settings.llm_max_concurrency)) or 4))),
     )
 
 
@@ -46,7 +53,6 @@ def _extract_json_block(text: str) -> Optional[dict]:
     if not text:
         return None
     cleaned = text.strip()
-    # Strip markdown fences if present
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
     if fence:
         cleaned = fence.group(1)
@@ -62,21 +68,20 @@ def _extract_json_block(text: str) -> Optional[dict]:
         return None
 
 
-def call_external_llm_json(
-    db: Session,
+def invoke_llm_http(
+    cfg: LLMRuntimeConfig,
     *,
-    task_id: str,
     stage: str,  # CHECKLIST | RAG_SCAN | VERIFIER | RULE_EXTRACT
     system_prompt: str,
     user_prompt: str,
     use_verifier_model: bool = False,
     use_fast_model: bool = False,
+    max_retries: int = 3,
 ) -> LLMResponse:
     """
-    Calls OpenAI-compatible Chat Completions endpoint using ONLY already-desensitized payloads,
-    and unconditionally persists an OutboundAPIAuditLog entry for InfoSec auditing.
+    Thread-safe pure HTTP LLM invocation with exponential backoff retries on 429/5xx/timeouts.
+    Does NOT touch SQLAlchemy sessions, making it 100% safe inside ThreadPoolExecutor workers.
     """
-    cfg = load_llm_config(db)
     if not cfg.api_key:
         raise RuntimeError("LLM_API_KEY is not configured")
 
@@ -97,41 +102,48 @@ def call_external_llm_json(
         ],
     }
 
+    last_exc: Optional[Exception] = None
+    data = None
     t0 = time.perf_counter()
-    with httpx.Client(timeout=cfg.timeout_seconds) as client:
-        resp = client.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {cfg.api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+
+    for attempt in range(max_retries):
+        try:
+            with httpx.Client(timeout=cfg.timeout_seconds) as client:
+                resp = client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {cfg.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries - 1:
+                    time.sleep(1.2 * (2 ** attempt))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+            last_exc = exc
+            if attempt < max_retries - 1:
+                time.sleep(1.2 * (2 ** attempt))
+                continue
+            raise
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if exc.response.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries - 1:
+                time.sleep(1.2 * (2 ** attempt))
+                continue
+            raise
+
+    if data is None:
+        raise RuntimeError(f"外部大模型调用失败: {last_exc}")
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
-    content = (
-        data.get("choices", [{}])[0]
-        .get("message", {})
-        .get("content", "")
-    )
+    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
     usage = data.get("usage", {}) or {}
     prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
     completion_tokens = int(usage.get("completion_tokens", 0) or 0)
-
-    # Mandatory InfoSec outbound payload audit log
-    audit_log = OutboundAPIAuditLog(
-        task_id=task_id,
-        provider_model=model,
-        stage=stage,
-        sent_desensitized_payload=user_prompt,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        latency_ms=latency_ms,
-    )
-    db.add(audit_log)
-    db.commit()
 
     return LLMResponse(
         content=content,
@@ -140,4 +152,45 @@ def call_external_llm_json(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         latency_ms=latency_ms,
+        stage=stage,
+        sent_payload=user_prompt,
     )
+
+
+def persist_outbound_log(db: Session, task_id: str, resp: LLMResponse):
+    """Persist InfoSec outbound payload audit log on the main DB session thread."""
+    db.add(
+        OutboundAPIAuditLog(
+            task_id=task_id,
+            provider_model=resp.model,
+            stage=resp.stage,
+            sent_desensitized_payload=resp.sent_payload,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            latency_ms=resp.latency_ms,
+        )
+    )
+
+
+def call_external_llm_json(
+    db: Session,
+    *,
+    task_id: str,
+    stage: str,
+    system_prompt: str,
+    user_prompt: str,
+    use_verifier_model: bool = False,
+    use_fast_model: bool = False,
+) -> LLMResponse:
+    cfg = load_llm_config(db)
+    resp = invoke_llm_http(
+        cfg,
+        stage=stage,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        use_verifier_model=use_verifier_model,
+        use_fast_model=use_fast_model,
+    )
+    persist_outbound_log(db, task_id, resp)
+    db.commit()
+    return resp

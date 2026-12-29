@@ -11,6 +11,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { useFeedback } from '../components/FeedbackProvider';
 import type { DesensitizationPreview, DetectedEntity } from '../types';
 
 interface DesensitizationPageProps {
@@ -64,6 +65,7 @@ export function DesensitizationPage({
   onBack,
   onAuditCompleted,
 }: DesensitizationPageProps) {
+  const { notify, confirm } = useFeedback();
   const [data, setData] = useState<DesensitizationPreview | null>(null);
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
@@ -133,6 +135,7 @@ export function DesensitizationPage({
 
   const handleToggleEntity = async (entityId: string) => {
     if (!data) return;
+    const target = data.entities.find((e) => e.id === entityId);
     setUpdating(true);
     try {
       const next = data.entities.map((e) =>
@@ -140,8 +143,16 @@ export function DesensitizationPage({
       );
       const updated = await api.updateDesensitization(taskId, { entities: next });
       setData(updated);
+      if (target) {
+        notify(
+          'info',
+          target.enabled ? `已取消脱敏：${target.original}` : `已重新启用脱敏：${target.original}`
+        );
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '更新失败');
+      const msg = err instanceof Error ? err.message : '更新失败';
+      setError(msg);
+      notify('error', '更新脱敏状态失败', msg);
     } finally {
       setUpdating(false);
     }
@@ -149,32 +160,52 @@ export function DesensitizationPage({
 
   const handleAddManualTerm = async () => {
     if (!newTerm.trim()) return;
+    const term = newTerm.trim();
     setUpdating(true);
     try {
       const updated = await api.updateDesensitization(taskId, {
         entities: data?.entities || [],
-        add_term: newTerm.trim(),
+        add_term: term,
         add_entity_type: 'CUSTOM',
         add_to_global_dict: saveToGlobal,
       });
       setData(updated);
       setNewTerm('');
+      notify(
+        'success',
+        `已补充脱敏词：${term}`,
+        saveToGlobal ? '并已同步沉淀到企业全局敏感词库' : '仅对当前文档生效'
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : '补充敏感词失败');
+      const msg = err instanceof Error ? err.message : '补充敏感词失败';
+      setError(msg);
+      notify('error', '补充敏感词失败', msg);
     } finally {
       setUpdating(false);
     }
   };
 
   const handleConfirmAndAudit = async () => {
+    const activeCnt = (data?.entities || []).filter((e) => e.enabled).length;
+    const ok = await confirm({
+      title: '确认脱敏安全并放行审查？',
+      description: `当前已启用 ${activeCnt} 项实体脱敏。确认后系统将记录放行审计时间戳，并将脱敏后的文本送入 Checklist + RAG 双引擎审查。`,
+      confirmText: '确认放行并开始审查',
+      variant: 'primary',
+    });
+    if (!ok) return;
+
     setError('');
     setAuditing(true);
     setProgress({ pct: 8, message: '脱敏已人工确认放行，正在启动 Checklist + RAG 双引擎...' });
     try {
       await api.confirmAndAudit(taskId);
+      notify('info', '脱敏已放行，双引擎合规审查启动中');
     } catch (err) {
       setAuditing(false);
-      setError(err instanceof Error ? err.message : '启动审查失败');
+      const msg = err instanceof Error ? err.message : '启动审查失败';
+      setError(msg);
+      notify('error', '启动审查失败', msg);
     }
   };
 

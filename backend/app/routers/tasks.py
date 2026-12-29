@@ -6,12 +6,13 @@ from typing import List, Optional
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import SessionLocal, get_db
+from app.pagination import paginate_query
 from app.models import (
     AuditFinding,
     AuditTask,
@@ -23,9 +24,10 @@ from app.models import (
     RuleSet,
     User,
 )
-from app.schemas import FindingReviewUpdate, FromSampleRequest, UpdateEntitiesRequest
+from app.schemas import BatchDeleteRequest, FindingReviewUpdate, FromSampleRequest, UpdateEntitiesRequest
 from app.security import decrypt_mapping, encrypt_mapping
 from app.services.audit_engine import run_dual_engine_audit
+from app.services.confidence import verify_quote_grounding
 from app.services.desensitizer import (
     CATEGORY_LABELS,
     DetectedEntity,
@@ -210,6 +212,10 @@ def get_dashboard_stats(
 
 @router.get("")
 def list_tasks(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    keyword: str = Query(""),
+    status: str = Query(""),
     x_user: Optional[str] = Header(default="legal", alias="X-User"),
     db: Session = Depends(get_db),
 ):
@@ -217,7 +223,12 @@ def list_tasks(
     q = db.query(AuditTask)
     if user.role == "BUSINESS":
         q = q.filter(AuditTask.user_id == user.id)
-    tasks = q.order_by(AuditTask.created_at.desc()).limit(50).all()
+    if keyword.strip():
+        q = q.filter(AuditTask.file_name.ilike(f"%{keyword.strip()}%"))
+    if status.strip():
+        q = q.filter(AuditTask.status == status.strip())
+
+    tasks, meta = paginate_query(q.order_by(AuditTask.created_at.desc()), page=page, page_size=page_size)
 
     out = []
     for t in tasks:
@@ -249,7 +260,55 @@ def list_tasks(
                 },
             }
         )
-    return out
+    return {"items": out, **meta}
+
+
+@router.delete("/{task_id}")
+def delete_task(
+    task_id: str,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    user = _get_current_user(db, x_user)
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="审查任务不存在")
+    if user.role == "BUSINESS" and task.user_id != user.id:
+        raise HTTPException(status_code=403, detail="权限不足：仅可删除本人创建的审查任务")
+    p = Path(task.file_path)
+    if p.exists():
+        try:
+            p.unlink()
+        except Exception:
+            pass
+    db.delete(task)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/batch-delete")
+def batch_delete_tasks(
+    body: BatchDeleteRequest,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    if not body.ids:
+        return {"deleted_count": 0}
+    user = _get_current_user(db, x_user)
+    q = db.query(AuditTask).filter(AuditTask.id.in_(body.ids))
+    if user.role == "BUSINESS":
+        q = q.filter(AuditTask.user_id == user.id)
+    tasks = q.all()
+    for task in tasks:
+        p = Path(task.file_path)
+        if p.exists():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        db.delete(task)
+    db.commit()
+    return {"deleted_count": len(tasks)}
 
 
 @router.post("/upload")
@@ -457,6 +516,33 @@ def confirm_desensitization_and_start_audit(
     return {"task_id": task.id, "status": task.status}
 
 
+@router.post("/{task_id}/re-audit")
+def re_audit_task(
+    task_id: str,
+    background_tasks: BackgroundTasks,
+    x_user: Optional[str] = Header(default="legal", alias="X-User"),
+    db: Session = Depends(get_db),
+):
+    """Re-run dual-engine audit on an already desensitization-confirmed task (e.g. after rule/model update)."""
+    user = _get_current_user(db, x_user)
+    task = db.get(AuditTask, task_id)
+    if not task or not task.vault:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    if user.role == "BUSINESS" and task.user_id != user.id:
+        raise HTTPException(status_code=403, detail="权限不足：仅可重新审查本人提交的任务")
+    if not task.vault.confirmed_at:
+        raise HTTPException(status_code=400, detail="该任务尚未完成脱敏放行确认，请先进入脱敏网关确认")
+
+    task.status = "AUDITING"
+    task.error_message = ""
+    task.progress_pct = 8
+    task.progress_message = "正在按最新规则集与模型配置重新执行双引擎审查..."
+    db.commit()
+
+    background_tasks.add_task(_run_audit_background, task.id)
+    return {"task_id": task.id, "status": task.status}
+
+
 @router.get("/{task_id}/status")
 def get_task_status(task_id: str, db: Session = Depends(get_db)):
     task = db.get(AuditTask, task_id)
@@ -496,6 +582,11 @@ def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
     high_risk_or_low_conf = 0
     findings_out = []
 
+    substantive_pairs = [
+        (b.id, b.raw_text) for b in blocks if b.block_type != "heading"
+    ] or [(b.id, b.raw_text) for b in blocks]
+    block_text_map = {b.id: b.raw_text for b in blocks}
+
     for f in findings:
         eff_status = f.human_override_status or f.status
         if f.human_review_status != "FALSE_POSITIVE":
@@ -508,11 +599,31 @@ def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
         except Exception:
             breakdown = {}
 
+        restored_quote = restore_text(f.quoted_text, mapping)
+
+        # Self-healing anchor verification: ensure block_id accurately matches the restored quote
+        # (fixes any legacy tasks audited before improved grounding, and prevents stale mis-anchors)
+        resolved_block_id = f.block_id
+        if eff_status == "MISSING":
+            resolved_block_id = None
+        elif restored_quote.strip():
+            preferred = {f.block_id} if f.block_id and f.block_id in block_text_map else None
+            _, _, re_bid, breaker = verify_quote_grounding(
+                restored_quote,
+                substantive_pairs,
+                eff_status,
+                preferred_block_ids=preferred,
+            )
+            if not breaker and re_bid:
+                resolved_block_id = re_bid
+            elif breaker:
+                resolved_block_id = None
+
         findings_out.append(
             {
                 "id": f.id,
                 "rule_id": f.rule_id,
-                "block_id": f.block_id,
+                "block_id": resolved_block_id,
                 "engine_source": f.engine_source,
                 "rule_code": f.rule_code,
                 "rule_title": f.rule_title,
@@ -523,7 +634,7 @@ def get_review_workspace(task_id: str, db: Session = Depends(get_db)):
                 "confidence_pct": int(round(f.confidence_score * 100)),
                 "confidence_level": f.confidence_level,
                 "confidence_breakdown": breakdown,
-                "quoted_text": restore_text(f.quoted_text, mapping),
+                "quoted_text": restored_quote,
                 "analysis": restore_text(f.analysis, mapping),
                 "suggestion": restore_text(f.suggestion, mapping),
                 "verifier_verdict": f.verifier_verdict,

@@ -73,6 +73,24 @@ class KBSearchRequest(BaseModel):
     top_k: int = 5
 
 
+class KBChunkUpdate(BaseModel):
+    section_title: Optional[str] = None
+    content: Optional[str] = None
+
+
+class ExtractRulesRequest(BaseModel):
+    rule_set_id: str
+    max_rules: int = 12
+
+
+class BatchPublishRulesRequest(BaseModel):
+    rule_ids: Optional[List[str]] = None  # None -> publish all DRAFT rules in the rule set
+
+
+class BatchDeleteRequest(BaseModel):
+    ids: List[str] = Field(default_factory=list)
+
+
 class SensitiveTermCreate(BaseModel):
     term: str
     entity_type: str = "CUSTOM"

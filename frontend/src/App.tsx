@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, setCurrentUsername } from './api/client';
+import { FeedbackProvider, useFeedback } from './components/FeedbackProvider';
 import { Sidebar, type NavKey } from './components/Sidebar';
 import { DesensitizationPage } from './pages/DesensitizationPage';
 import { GovernancePage } from './pages/GovernancePage';
@@ -13,11 +14,12 @@ type ViewState =
   | { type: 'desensitization'; taskId: string }
   | { type: 'review'; taskId: string };
 
-export default function App() {
+function AppContent() {
   const [view, setView] = useState<ViewState>({ type: 'nav', nav: 'workbench' });
   const [users, setUsers] = useState<UserInfo[]>([]);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [ruleSets, setRuleSets] = useState<RuleSet[]>([]);
+  const { notify } = useFeedback();
 
   const loadGlobalData = useCallback(async () => {
     try {
@@ -41,10 +43,13 @@ export default function App() {
   const handleSwitchUser = async (username: string) => {
     setCurrentUsername(username);
     await loadGlobalData();
+    const target = users.find((u) => u.username === username);
+    if (target) {
+      notify('info', `已切换身份：${target.display_name}`, `当前权限角色：${target.role}`);
+    }
   };
 
-  const activeNav: NavKey =
-    view.type === 'nav' ? view.nav : 'workbench';
+  const activeNav: NavKey = view.type === 'nav' ? view.nav : 'workbench';
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-slate-50 text-slate-900">
@@ -105,9 +110,21 @@ export default function App() {
               loadGlobalData();
               setView({ type: 'nav', nav: 'workbench' });
             }}
+            onReAuditStarted={(tid) => {
+              loadGlobalData();
+              setView({ type: 'desensitization', taskId: tid });
+            }}
           />
         )}
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <FeedbackProvider>
+      <AppContent />
+    </FeedbackProvider>
   );
 }

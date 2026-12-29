@@ -1,6 +1,6 @@
 from dataclasses import dataclass, asdict
 from difflib import SequenceMatcher
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Set, Tuple
 import re
 
 
@@ -31,19 +31,23 @@ _RUBRIC_MAP = {
     "AMBIGUOUS_PHRASING": (0.52, "表述存在歧义空间"),
 }
 
+_PUNCT_SPACE_RE = re.compile(r"[\s，。；：、,.!！?？“”\"'‘’（）()【】\[\]《》<>—\-_]+")
+
 
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", "", (text or "")).strip().lower()
+    return _PUNCT_SPACE_RE.sub("", (text or "")).strip().lower()
 
 
 def verify_quote_grounding(
     quoted_text: str,
-    candidate_blocks: List[Tuple[str, str]],  # List of (block_id, desensitized_text)
+    candidate_blocks: List[Tuple[str, str]],  # List of (block_id, text)
     status: str,
+    preferred_block_ids: Optional[Iterable[str]] = None,
 ) -> Tuple[float, str, Optional[str], bool]:
     """
     Anti-Hallucination Grounding Check:
-    Verifies whether the LLM's quoted_text actually exists in the document blocks.
+    Verifies whether the LLM's quoted_text actually exists in the document blocks and
+    returns the most accurate anchored block_id.
     Returns (grounding_score, label, matched_block_id, breaker_triggered).
     """
     if status == "MISSING":
@@ -53,27 +57,61 @@ def verify_quote_grounding(
     if not q_norm or len(q_norm) < 4:
         return 0.30, "未提供有效原文摘录（触发防幻觉熔断）", None, True
 
-    best_ratio = 0.0
-    best_block_id: Optional[str] = None
+    preferred: Set[str] = set(preferred_block_ids or [])
 
+    normalized_blocks: List[Tuple[str, str]] = []
     for block_id, block_text in candidate_blocks:
         b_norm = _normalize(block_text)
-        if not b_norm:
+        if b_norm:
+            normalized_blocks.append((block_id, b_norm))
+
+    # Pass 1: Exact substring match (quote appears verbatim inside block).
+    # Prefer retrieved top_blocks first, then the most concise/specific block containing the quote.
+    exact_hits: List[Tuple[int, int, str]] = []
+    for block_id, b_norm in normalized_blocks:
+        if q_norm in b_norm:
+            exact_hits.append((0 if block_id in preferred else 1, len(b_norm), block_id))
+    if exact_hits:
+        exact_hits.sort(key=lambda x: (x[0], x[1]))
+        return 0.98, "原文已精准锚定", exact_hits[0][2], False
+
+    # Pass 2: Block is a substantial substring of quote (e.g., quote spans adjacent text).
+    # Guard against tiny noisy blocks like "甲方" stealing the anchor!
+    reverse_hits: List[Tuple[int, float, str]] = []
+    for block_id, b_norm in normalized_blocks:
+        if len(b_norm) >= 12 and b_norm in q_norm:
+            coverage = len(b_norm) / max(len(q_norm), 1)
+            if coverage >= 0.45:
+                reverse_hits.append((0 if block_id in preferred else 1, -coverage, block_id))
+    if reverse_hits:
+        reverse_hits.sort(key=lambda x: (x[0], x[1]))
+        return 0.94, "原文已精准锚定", reverse_hits[0][2], False
+
+    # Pass 3: Sliding-window fuzzy match across full block text (handles OCR / minor rewording)
+    best_ratio = 0.0
+    best_is_preferred = False
+    best_block_id: Optional[str] = None
+    q_sample = q_norm[:220]
+
+    for block_id, b_norm in normalized_blocks:
+        if len(b_norm) < 6:
             continue
-        if q_norm in b_norm or b_norm in q_norm:
-            return 0.98, "原文已精准锚定", block_id, False
-        # Sliding fuzzy match for minor punctuation / OCR differences
-        ratio = SequenceMatcher(None, q_norm[:180], b_norm[:600]).ratio()
-        # Also check partial window match when block is longer than quote
-        if len(b_norm) > len(q_norm):
-            win = len(q_norm)
+        ratio = SequenceMatcher(None, q_sample, b_norm[: max(len(q_sample) * 2, 400)]).ratio()
+        if len(b_norm) > len(q_sample):
+            win = len(q_sample)
             step = max(1, win // 3)
-            for start in range(0, min(len(b_norm) - win + 1, 600), step):
-                sub_ratio = SequenceMatcher(None, q_norm, b_norm[start : start + win]).ratio()
+            limit = min(len(b_norm) - win + 1, 2400)
+            for start in range(0, limit, step):
+                sub_ratio = SequenceMatcher(None, q_sample, b_norm[start : start + win]).ratio()
                 if sub_ratio > ratio:
                     ratio = sub_ratio
-        if ratio > best_ratio:
+        is_pref = block_id in preferred
+        # Slight tie-break bonus for blocks actually retrieved for this rule
+        effective_ratio = ratio + (0.03 if is_pref else 0.0)
+        best_effective = best_ratio + (0.03 if best_is_preferred else 0.0)
+        if effective_ratio > best_effective:
             best_ratio = ratio
+            best_is_preferred = is_pref
             best_block_id = block_id
 
     if best_ratio >= 0.82:
@@ -81,7 +119,8 @@ def verify_quote_grounding(
     if best_ratio >= 0.62:
         return 0.72, "原文部分锚定（建议核对上下文）", best_block_id, False
 
-    return 0.25, "原文定位未命中（触发防幻觉熔断）", best_block_id, True
+    # Grounding failed: do NOT attach a random unrelated paragraph!
+    return 0.25, "原文定位未命中（触发防幻觉熔断）", None, True
 
 
 def compute_confidence(
@@ -92,6 +131,7 @@ def compute_confidence(
     candidate_blocks: List[Tuple[str, str]],
     verifier_verdict: str,  # AGREED | PARTIAL | OVERTURNED | SKIPPED
     llm_rubric: str,  # EXACT_TEXT_MATCH | SINGLE_STEP_LOGIC | CROSS_SECTION_CONTEXT | AMBIGUOUS_PHRASING
+    preferred_block_ids: Optional[Iterable[str]] = None,
 ) -> Tuple[float, str, str, Optional[str], dict]:
     """
     Computes multi-dimensional explainable confidence:
@@ -99,7 +139,10 @@ def compute_confidence(
     Returns (final_score, confidence_level, adjusted_status, matched_block_id, breakdown_dict).
     """
     s_grounding, grounding_label, matched_block_id, breaker = verify_quote_grounding(
-        quoted_text, candidate_blocks, status
+        quoted_text,
+        candidate_blocks,
+        status,
+        preferred_block_ids=preferred_block_ids,
     )
 
     s_clarity, clarity_label = _RULE_CLARITY_BASE.get(

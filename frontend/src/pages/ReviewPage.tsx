@@ -1,56 +1,102 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Crosshair,
   Download,
   FileWarning,
   Flag,
   HelpCircle,
   Loader2,
+  RefreshCw,
   Scale,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { useFeedback } from '../components/FeedbackProvider';
 import type { AuditFinding, ReviewWorkspaceData } from '../types';
 
 interface ReviewPageProps {
   taskId: string;
   onBack: () => void;
+  onReAuditStarted?: (taskId: string) => void;
 }
 
 type FilterKey = 'ALL' | 'FOCUS' | 'NON_COMPLIANT' | 'MISSING' | 'UNCERTAIN' | 'COMPLIANT';
 
 const STATUS_META: Record<
   string,
-  { label: string; badge: string; border: string; highlight: string }
+  {
+    label: string;
+    badge: string;
+    activePill: string;
+    cardBorder: string;
+    idleBlock: string;
+    activeBlock: string;
+    activeMark: string;
+    idleMark: string;
+    flashClass: string;
+  }
 > = {
   NON_COMPLIANT: {
     label: '不合规',
-    badge: 'bg-rose-100 text-rose-800 border-rose-200',
-    border: 'border-l-rose-500',
-    highlight: 'bg-rose-50 border-rose-300 ring-1 ring-rose-300',
+    badge: 'bg-rose-100 text-rose-800 border-rose-300',
+    activePill: 'bg-rose-600 text-white border-rose-700 shadow-sm',
+    cardBorder: 'border-l-rose-500',
+    idleBlock:
+      'bg-rose-50/85 border border-rose-200 border-l-4 border-l-rose-500 hover:bg-rose-100/70 hover:border-rose-300',
+    activeBlock:
+      'bg-rose-100/85 border-2 border-rose-600 border-l-[6px] border-l-rose-600 ring-4 ring-rose-200/80 shadow-lg',
+    activeMark:
+      'bg-rose-300/90 text-rose-950 font-semibold px-1 py-0.5 rounded underline decoration-rose-600 decoration-2 underline-offset-2',
+    idleMark: 'bg-rose-200/75 text-rose-950 px-0.5 rounded',
+    flashClass: 'animate-focus-rose',
   },
   MISSING: {
     label: '条款缺失',
-    badge: 'bg-orange-100 text-orange-800 border-orange-200',
-    border: 'border-l-orange-500',
-    highlight: 'bg-orange-50 border-orange-300',
+    badge: 'bg-orange-100 text-orange-800 border-orange-300',
+    activePill: 'bg-orange-600 text-white border-orange-700 shadow-sm',
+    cardBorder: 'border-l-orange-500',
+    idleBlock: 'bg-orange-50/80 border border-orange-200 border-l-4 border-l-orange-500',
+    activeBlock:
+      'bg-orange-100/80 border-2 border-orange-600 border-l-[6px] border-l-orange-600 ring-4 ring-orange-200/80 shadow-lg',
+    activeMark: 'bg-orange-300/80 text-orange-950 font-semibold px-1 py-0.5 rounded',
+    idleMark: 'bg-orange-200/70 text-orange-950 px-0.5 rounded',
+    flashClass: 'animate-focus-amber',
   },
   UNCERTAIN: {
     label: '存疑待核',
-    badge: 'bg-amber-100 text-amber-800 border-amber-200',
-    border: 'border-l-amber-500',
-    highlight: 'bg-amber-50 border-amber-300 ring-1 ring-amber-300',
+    badge: 'bg-amber-100 text-amber-800 border-amber-300',
+    activePill: 'bg-amber-600 text-white border-amber-700 shadow-sm',
+    cardBorder: 'border-l-amber-500',
+    idleBlock:
+      'bg-amber-50/85 border border-amber-200 border-l-4 border-l-amber-500 hover:bg-amber-100/70 hover:border-amber-300',
+    activeBlock:
+      'bg-amber-100/85 border-2 border-amber-600 border-l-[6px] border-l-amber-600 ring-4 ring-amber-200/80 shadow-lg',
+    activeMark:
+      'bg-amber-300/90 text-amber-950 font-semibold px-1 py-0.5 rounded underline decoration-amber-600 decoration-2 underline-offset-2',
+    idleMark: 'bg-amber-200/75 text-amber-950 px-0.5 rounded',
+    flashClass: 'animate-focus-amber',
   },
   COMPLIANT: {
     label: '合规',
-    badge: 'bg-emerald-100 text-emerald-800 border-emerald-200',
-    border: 'border-l-emerald-500',
-    highlight: 'bg-emerald-50/70 border-emerald-300',
+    badge: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+    activePill: 'bg-emerald-600 text-white border-emerald-700 shadow-sm',
+    cardBorder: 'border-l-emerald-500',
+    idleBlock:
+      'bg-emerald-50/45 border border-emerald-200/80 border-l-4 border-l-emerald-400 hover:bg-emerald-50/90',
+    activeBlock:
+      'bg-emerald-100/75 border-2 border-emerald-600 border-l-[6px] border-l-emerald-600 ring-4 ring-emerald-200/80 shadow-lg',
+    activeMark:
+      'bg-emerald-200/90 text-emerald-950 font-semibold px-1 py-0.5 rounded underline decoration-emerald-600 decoration-2 underline-offset-2',
+    idleMark: 'bg-emerald-100/80 text-emerald-950 px-0.5 rounded',
+    flashClass: 'animate-focus-emerald',
   },
 };
 
@@ -59,6 +105,99 @@ const SEV_META: Record<string, { label: string; cls: string }> = {
   MEDIUM: { label: '中风险 · 建议修改', cls: 'bg-amber-500 text-white' },
   LOW: { label: '低风险 · 优化提示', cls: 'bg-slate-200 text-slate-700' },
 };
+
+const SKIP_NORM_CHAR_RE = /[\s，。；：、,.!！?？“”"'‘’（）()【】\[\]《》<>—\-_]/;
+
+function findQuoteRangeInText(text: string, quote: string): [number, number] | null {
+  if (!text || !quote || quote.trim().length < 4) return null;
+
+  // 1. Direct exact substring match
+  const directIdx = text.indexOf(quote.trim());
+  if (directIdx !== -1) {
+    return [directIdx, directIdx + quote.trim().length];
+  }
+
+  // 2. Punctuation & whitespace tolerant match mapping normalized indices back to original offsets
+  const normChars: string[] = [];
+  const origOffsets: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (!SKIP_NORM_CHAR_RE.test(ch)) {
+      normChars.push(ch.toLowerCase());
+      origOffsets.push(i);
+    }
+  }
+  const textNorm = normChars.join('');
+
+  const quoteNormChars: string[] = [];
+  for (let i = 0; i < quote.length; i++) {
+    const ch = quote[i];
+    if (!SKIP_NORM_CHAR_RE.test(ch)) {
+      quoteNormChars.push(ch.toLowerCase());
+    }
+  }
+  const quoteNorm = quoteNormChars.join('');
+  if (quoteNorm.length < 4 || textNorm.length < 4) return null;
+
+  const hit = textNorm.indexOf(quoteNorm);
+  if (hit !== -1) {
+    const startOrig = origOffsets[hit];
+    const endOrig = origOffsets[hit + quoteNorm.length - 1] + 1;
+    return [startOrig, endOrig];
+  }
+
+  // 3. Partial prefix/core probe if LLM trimmed or slightly altered the tail of the quote
+  const probeLen = Math.min(quoteNorm.length, 24);
+  if (probeLen >= 6) {
+    const probe = quoteNorm.slice(0, probeLen);
+    const probeHit = textNorm.indexOf(probe);
+    if (probeHit !== -1) {
+      const startOrig = origOffsets[probeHit];
+      const endNormIdx = Math.min(textNorm.length - 1, probeHit + quoteNorm.length - 1);
+      const endOrig = origOffsets[endNormIdx] + 1;
+      return [startOrig, endOrig];
+    }
+  }
+
+  return null;
+}
+
+function renderHighlightedParagraph(
+  text: string,
+  finding: AuditFinding | null,
+  isSelected: boolean
+) {
+  if (!finding || !finding.quoted_text) return text;
+  const range = findQuoteRangeInText(text, finding.quoted_text);
+  if (!range) return text;
+
+  const [start, end] = range;
+  const sm = STATUS_META[finding.effective_status] || STATUS_META.UNCERTAIN;
+  const markCls = isSelected ? sm.activeMark : sm.idleMark;
+
+  return (
+    <>
+      {text.slice(0, start)}
+      <mark className={markCls}>{text.slice(start, end)}</mark>
+      {text.slice(end)}
+    </>
+  );
+}
+
+function scrollPaneToElement(
+  container: HTMLDivElement | null,
+  target: HTMLDivElement | null,
+  behavior: ScrollBehavior = 'smooth'
+) {
+  if (!container || !target) return;
+  const cRect = container.getBoundingClientRect();
+  const tRect = target.getBoundingClientRect();
+  const relativeTop = tRect.top - cRect.top + container.scrollTop;
+  // Place target in the comfortable upper-middle ~26% of the pane (leaves room for sticky header)
+  const offset = Math.min(container.clientHeight * 0.26, 150);
+  const desiredTop = Math.max(0, relativeTop - offset);
+  container.scrollTo({ top: desiredTop, behavior });
+}
 
 function ConfidenceBadge({ finding }: { finding: AuditFinding }) {
   const cls =
@@ -81,38 +220,65 @@ function ConfidenceBadge({ finding }: { finding: AuditFinding }) {
   );
 }
 
-export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
+export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps) {
+  const { notify, confirm } = useFeedback();
   const [data, setData] = useState<ReviewWorkspaceData | null>(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<FilterKey>('ALL');
   const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
+  const [pulseBlockId, setPulseBlockId] = useState<string | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
   const [fpModalFinding, setFpModalFinding] = useState<AuditFinding | null>(null);
   const [fpReason, setFpReason] = useState('');
   const [fpSaveException, setFpSaveException] = useState(true);
-  const [toast, setToast] = useState('');
 
+  const leftScrollRef = useRef<HTMLDivElement | null>(null);
+  const rightScrollRef = useRef<HTMLDivElement | null>(null);
   const blockRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const pendingRightScrollId = useRef<string | null>(null);
+  const hasInitialScrolled = useRef(false);
 
   const loadData = async () => {
     try {
       const res = await api.getReview(taskId);
       setData(res);
-      if (!activeFindingId && res.findings.length > 0) {
-        setActiveFindingId(res.findings[0].id);
-      }
+      setActiveFindingId((prev) => {
+        if (prev && res.findings.some((f) => f.id === prev)) return prev;
+        // Prefer the first anchored risk finding on initial load so left pane highlights immediately
+        const firstAnchored = res.findings.find(
+          (f) => f.block_id && f.effective_status !== 'COMPLIANT'
+        );
+        return firstAnchored?.id || res.findings[0]?.id || null;
+      });
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    hasInitialScrolled.current = false;
     loadData();
   }, [taskId]);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(''), 3000);
-  };
+  const fireBlockFlash = useCallback((blockId: string) => {
+    if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+    setPulseBlockId(null);
+    requestAnimationFrame(() => {
+      setPulseBlockId(blockId);
+      pulseTimerRef.current = window.setTimeout(() => setPulseBlockId(null), 1150);
+    });
+  }, []);
+
+  const triggerLeftFocus = useCallback(
+    (blockId: string | null, behavior: ScrollBehavior = 'smooth') => {
+      if (!blockId) return;
+      const target = blockRefs.current[blockId];
+      scrollPaneToElement(leftScrollRef.current, target, behavior);
+      fireBlockFlash(blockId);
+    },
+    [fireBlockFlash]
+  );
 
   const filteredFindings = useMemo(() => {
     if (!data) return [];
@@ -134,24 +300,101 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
     [data, activeFindingId]
   );
 
-  // Map block_id -> highest priority finding on that block
-  const blockFindingMap = useMemo(() => {
-    const map = new Map<string, AuditFinding>();
+  // Ordered anchored actionable findings for Prev/Next stepping
+  const anchoredFindings = useMemo(() => {
+    if (!data) return [];
+    const blockOrder = new Map(data.blocks.map((b) => [b.id, b.order_index]));
+    return data.findings
+      .filter((f) => f.block_id && f.human_review_status !== 'FALSE_POSITIVE')
+      .sort((a, b) => (blockOrder.get(a.block_id!) ?? 9999) - (blockOrder.get(b.block_id!) ?? 9999));
+  }, [data]);
+
+  // Multi-finding map: block_id -> ALL active (non-FP) findings anchored to that block
+  const blockFindingsMap = useMemo(() => {
+    const map = new Map<string, AuditFinding[]>();
+    const statusPriority: Record<string, number> = {
+      NON_COMPLIANT: 0,
+      UNCERTAIN: 1,
+      MISSING: 2,
+      COMPLIANT: 3,
+    };
     for (const f of data?.findings || []) {
       if (!f.block_id || f.human_review_status === 'FALSE_POSITIVE') continue;
-      const prev = map.get(f.block_id);
-      if (!prev || prev.effective_status === 'COMPLIANT') {
-        map.set(f.block_id, f);
-      }
+      const list = map.get(f.block_id) || [];
+      list.push(f);
+      map.set(f.block_id, list);
+    }
+    for (const [, list] of map) {
+      list.sort(
+        (a, b) =>
+          (statusPriority[a.effective_status] ?? 4) - (statusPriority[b.effective_status] ?? 4)
+      );
     }
     return map;
   }, [data]);
 
-  const selectFinding = (f: AuditFinding) => {
-    setActiveFindingId(f.id);
-    if (f.block_id && blockRefs.current[f.block_id]) {
-      blockRefs.current[f.block_id]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  // Scroll left pane to the initial active finding once blocks have mounted
+  useEffect(() => {
+    if (!data || hasInitialScrolled.current || !activeFinding?.block_id) return;
+    const timer = requestAnimationFrame(() => {
+      triggerLeftFocus(activeFinding.block_id, 'auto');
+      hasInitialScrolled.current = true;
+    });
+    return () => cancelAnimationFrame(timer);
+  }, [data, activeFinding, triggerLeftFocus]);
+
+  // Complete pending Left -> Right scroll after filter updates
+  useEffect(() => {
+    if (!pendingRightScrollId.current) return;
+    const fid = pendingRightScrollId.current;
+    const cardEl = cardRefs.current[fid];
+    if (cardEl) {
+      scrollPaneToElement(rightScrollRef.current, cardEl, 'smooth');
+      pendingRightScrollId.current = null;
     }
+  }, [filteredFindings, activeFindingId]);
+
+  // Right card clicked -> focus & scroll LEFT document pane accurately
+  const selectFindingFromRight = (f: AuditFinding) => {
+    setActiveFindingId(f.id);
+    if (f.block_id) {
+      triggerLeftFocus(f.block_id, 'smooth');
+    } else if (leftScrollRef.current) {
+      // Missing/unanchored finding: scroll left pane smoothly to top where sticky notice is shown
+      leftScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  // Left block or rule pill clicked -> focus & scroll RIGHT finding card accurately
+  const selectFindingFromLeft = (f: AuditFinding) => {
+    setActiveFindingId(f.id);
+    if (f.block_id) {
+      fireBlockFlash(f.block_id);
+    }
+    const visibleInCurrentFilter = filteredFindings.some((item) => item.id === f.id);
+    if (!visibleInCurrentFilter) {
+      pendingRightScrollId.current = f.id;
+      setFilter('ALL');
+    } else {
+      const cardEl = cardRefs.current[f.id];
+      if (cardEl) {
+        scrollPaneToElement(rightScrollRef.current, cardEl, 'smooth');
+      } else {
+        pendingRightScrollId.current = f.id;
+      }
+    }
+  };
+
+  const stepAnchoredFinding = (delta: -1 | 1) => {
+    if (anchoredFindings.length === 0) return;
+    const curIdx = anchoredFindings.findIndex((f) => f.id === activeFindingId);
+    const nextIdx =
+      curIdx === -1
+        ? 0
+        : (curIdx + delta + anchoredFindings.length) % anchoredFindings.length;
+    const target = anchoredFindings[nextIdx];
+    selectFindingFromLeft(target);
+    triggerLeftFocus(target.block_id, 'smooth');
   };
 
   const handleAction = async (
@@ -161,17 +404,36 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
     notes = '',
     saveException = false
   ) => {
-    await api.updateFindingReview(taskId, f.id, {
-      human_review_status: status,
-      human_override_status: overrideStatus,
-      human_notes: notes,
-      save_as_exception: saveException,
-    });
-    await loadData();
-    if (status === 'ACCEPTED') showToast('已采纳修改建议，将写入导出报告与 Word 批注');
-    if (status === 'OVERRIDDEN') showToast('已人工改判该条款合规状态');
-    if (status === 'FALSE_POSITIVE') {
-      showToast(saveException ? '已标为误报并沉淀为规则例外案例（Few-shot）' : '已标记为误报');
+    if (status === 'OVERRIDDEN') {
+      const ok = await confirm({
+        title: '确认人工改判为「合规」？',
+        description: `将把规则「${f.rule_code} ${f.rule_title}」的结论人工覆盖为合规，导出汇总报告与 Word 批注时将不再作为风险提示。`,
+        confirmText: '确认改判合规',
+        variant: 'primary',
+      });
+      if (!ok) return;
+    }
+    try {
+      await api.updateFindingReview(taskId, f.id, {
+        human_review_status: status,
+        human_override_status: overrideStatus,
+        human_notes: notes,
+        save_as_exception: saveException,
+      });
+      await loadData();
+      if (status === 'ACCEPTED') {
+        notify('success', '已采纳修改建议', '导出汇总报告与原生 Word 批注时将自动包含该项');
+      } else if (status === 'OVERRIDDEN') {
+        notify('info', '已人工改判该条款为合规', `${f.rule_code} ${f.rule_title}`);
+      } else if (status === 'FALSE_POSITIVE') {
+        notify(
+          'success',
+          '已标记为误报',
+          saveException ? '已同步沉淀至知识库「已沉淀例外案例」' : undefined
+        );
+      }
+    } catch (err) {
+      notify('error', '操作失败', err instanceof Error ? err.message : '请稍后重试');
     }
   };
 
@@ -185,6 +447,8 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
   }
 
   if (!data) return null;
+
+  const activeAnchoredIndex = anchoredFindings.findIndex((f) => f.id === activeFindingId);
 
   return (
     <div className="h-full flex flex-col">
@@ -222,10 +486,37 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
           </div>
         </div>
 
-        {/* Export Buttons */}
+        {/* Export & Re-Audit Buttons */}
         <div className="flex items-center gap-2">
+          <button
+            onClick={async () => {
+              const ok = await confirm({
+                title: '按最新规则集与模型重新审查？',
+                description: `将复用《${data.task.file_name}》已确认的本地脱敏文本，重新并发执行 Checklist + RAG 双引擎审查并更新当前报告。`,
+                confirmText: '确认重新审查',
+                variant: 'primary',
+              });
+              if (!ok) return;
+              try {
+                await api.reAuditTask(taskId);
+                notify('info', '已启动重新审查', '正在实时执行并发审查...');
+                if (onReAuditStarted) {
+                  onReAuditStarted(taskId);
+                } else {
+                  onBack();
+                }
+              } catch (err) {
+                notify('error', '重新审查失败', err instanceof Error ? err.message : undefined);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            重新审查
+          </button>
           <a
             href={`/api/tasks/${taskId}/export/report-docx`}
+            onClick={() => notify('info', '正在生成并下载汇总报告 Word...')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
           >
             <Download className="w-3.5 h-3.5" />
@@ -234,6 +525,7 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
           {data.task.can_export_annotated_docx && (
             <a
               href={`/api/tasks/${taskId}/export/annotated-docx`}
+              onClick={() => notify('info', '正在生成并下载带原生批注的原合同 Word...')}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
             >
               <Download className="w-3.5 h-3.5" />
@@ -243,83 +535,170 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
         </div>
       </div>
 
-      {toast && (
-        <div className="bg-slate-900 text-white text-xs px-6 py-2 flex items-center gap-2">
-          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-          <span>{toast}</span>
-        </div>
-      )}
-
       {/* Dual-Pane Split Layout */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
-        {/* LEFT PANE: Original Restored Document with Highlight Anchors */}
-        <div className="lg:col-span-6 overflow-y-auto p-6 bg-slate-100/80 border-r border-slate-200">
-          <div className="max-w-3xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-7 space-y-3">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 text-xs text-slate-500">
-              <span className="font-medium text-slate-700">原文高亮对照视图（真实实体已本地还原）</span>
-              <span>点击高亮段落或右侧卡片联动定位</span>
+        {/* LEFT PANE: Original Restored Document with High-Contrast Highlight Anchors */}
+        <div className="lg:col-span-6 flex flex-col min-h-0 bg-slate-100/80 border-r border-slate-200">
+          {/* Sticky Left Pane Toolbar */}
+          <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-slate-800">原文高亮对照视图</span>
+              <span className="inline-flex items-center gap-1 text-[11px] text-rose-700">
+                <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" /> 不合规
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] text-amber-700">
+                <span className="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block" /> 存疑
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
+                <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" /> 合规
+              </span>
             </div>
 
-            {data.blocks.map((blk) => {
-              const linked = blockFindingMap.get(blk.id);
-              const isSelected = activeFinding?.block_id === blk.id;
-              const statusStyle = linked ? STATUS_META[linked.effective_status] : null;
-
-              const containerCls = isSelected
-                ? `rounded-lg p-3 border-2 transition-all ${
-                    linked?.effective_status === 'NON_COMPLIANT'
-                      ? 'bg-rose-50 border-rose-500 shadow-sm'
-                      : linked?.effective_status === 'UNCERTAIN'
-                      ? 'bg-amber-50 border-amber-500 shadow-sm'
-                      : 'bg-blue-50 border-blue-500 shadow-sm'
-                  }`
-                : linked && linked.effective_status !== 'COMPLIANT'
-                ? `rounded-lg p-2.5 border cursor-pointer transition-all ${statusStyle?.highlight || ''}`
-                : 'py-1 px-1';
-
-              return (
-                <div
-                  key={blk.id}
-                  ref={(el) => {
-                    blockRefs.current[blk.id] = el;
-                  }}
-                  onClick={() => {
-                    if (linked) setActiveFindingId(linked.id);
-                  }}
-                  className={containerCls}
+            {anchoredFindings.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 font-mono">
+                  {activeAnchoredIndex >= 0
+                    ? `定位 ${activeAnchoredIndex + 1} / ${anchoredFindings.length}`
+                    : `共 ${anchoredFindings.length} 处定位`}
+                </span>
+                <button
+                  onClick={() => stepAnchoredFinding(-1)}
+                  title="上一处高亮条款"
+                  className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
                 >
-                  {linked && linked.effective_status !== 'COMPLIANT' && (
-                    <div className="flex items-center justify-between mb-1.5">
-                      <span
-                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${statusStyle?.badge}`}
-                      >
-                        {linked.rule_code} · {statusStyle?.label} · 置信度 {linked.confidence_pct}%
-                      </span>
-                      <span className="text-[10px] text-slate-400">第 {blk.page_num} 页</span>
-                    </div>
-                  )}
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={() => stepAnchoredFinding(1)}
+                  title="下一处高亮条款"
+                  className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
 
-                  {blk.block_type === 'heading' ? (
-                    <h3 className="text-base font-bold text-slate-900">{blk.text}</h3>
-                  ) : blk.block_type === 'table' ? (
-                    <pre className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono whitespace-pre-wrap text-slate-700 overflow-x-auto">
-                      {blk.text}
-                    </pre>
-                  ) : (
-                    <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
-                      {blk.text}
-                    </p>
-                  )}
+          {/* Sticky Banner when Active Finding is MISSING or Unanchored */}
+          {activeFinding && !activeFinding.block_id && (
+            <div
+              className={`px-5 py-2.5 border-b text-xs flex items-start gap-2.5 shrink-0 ${
+                activeFinding.effective_status === 'MISSING'
+                  ? 'bg-orange-50 border-orange-200 text-orange-900'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              {activeFinding.effective_status === 'MISSING' ? (
+                <FileWarning className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              )}
+              <div>
+                <div className="font-semibold">
+                  {activeFinding.effective_status === 'MISSING'
+                    ? `当前选中「条款缺失」：${activeFinding.rule_code} ${activeFinding.rule_title}`
+                    : `当前项未能在原文中精准定位：${activeFinding.rule_code} ${activeFinding.rule_title}`}
                 </div>
-              );
-            })}
+                <div className="text-[11px] opacity-85 mt-0.5">
+                  {activeFinding.effective_status === 'MISSING'
+                    ? '全文检索确认原合同未包含该必备条款，因此左侧无对应高亮段落；导出带原生批注 Word 时将自动批注于文档抬头提醒增补。'
+                    : '模型未返回与原文匹配的准确摘录，系统已触发防幻觉熔断（不强行定位错误段落），请法务人工通读核实。'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Scrollable Original Document */}
+          <div ref={leftScrollRef} className="flex-1 overflow-y-auto p-5">
+            <div className="max-w-3xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-7 space-y-3">
+              {data.blocks.map((blk) => {
+                const attachedFindings = blockFindingsMap.get(blk.id) || [];
+                const activeOnThisBlock = attachedFindings.find((f) => f.id === activeFindingId) || null;
+                const primaryFinding = activeOnThisBlock || attachedFindings[0] || null;
+                const isSelected = Boolean(activeOnThisBlock) || activeFinding?.block_id === blk.id;
+                const displayFinding = activeOnThisBlock || primaryFinding;
+                const statusStyle = displayFinding
+                  ? STATUS_META[displayFinding.effective_status] || STATUS_META.UNCERTAIN
+                  : null;
+                const shouldFlash = isSelected && pulseBlockId === blk.id;
+
+                const containerCls = isSelected && statusStyle
+                  ? `rounded-xl p-3.5 transition-all cursor-pointer ${statusStyle.activeBlock} ${
+                      shouldFlash ? statusStyle.flashClass : ''
+                    }`
+                  : displayFinding && statusStyle
+                  ? `rounded-xl p-3 transition-all cursor-pointer ${statusStyle.idleBlock}`
+                  : 'py-1 px-2 rounded-lg';
+
+                return (
+                  <div
+                    key={blk.id}
+                    ref={(el) => {
+                      blockRefs.current[blk.id] = el;
+                    }}
+                    onClick={() => {
+                      if (displayFinding) selectFindingFromLeft(displayFinding);
+                    }}
+                    className={containerCls}
+                  >
+                    {/* Top Rule Pills Strip for Any Anchored Block */}
+                    {attachedFindings.length > 0 && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {isSelected && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-900 text-white">
+                              <Crosshair className="w-3 h-3" />
+                              当前定位
+                            </span>
+                          )}
+                          {attachedFindings.map((af) => {
+                            const afMeta = STATUS_META[af.effective_status] || STATUS_META.UNCERTAIN;
+                            const isPillActive = af.id === activeFindingId;
+                            return (
+                              <button
+                                key={af.id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectFindingFromLeft(af);
+                                }}
+                                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border transition-colors ${
+                                  isPillActive ? afMeta.activePill : afMeta.badge
+                                }`}
+                              >
+                                {af.rule_code} · {afMeta.label} · {af.confidence_pct}%
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <span className="text-[10px] text-slate-500 font-mono">第 {blk.page_num} 页</span>
+                      </div>
+                    )}
+
+                    {blk.block_type === 'heading' ? (
+                      <h3 className="text-base font-bold text-slate-900">
+                        {renderHighlightedParagraph(blk.text, displayFinding, isSelected)}
+                      </h3>
+                    ) : blk.block_type === 'table' ? (
+                      <pre className="p-3 rounded-lg bg-white/80 border border-slate-200 text-xs font-mono whitespace-pre-wrap text-slate-800 overflow-x-auto">
+                        {renderHighlightedParagraph(blk.text, displayFinding, isSelected)}
+                      </pre>
+                    ) : (
+                      <p className="text-sm text-slate-900 leading-relaxed whitespace-pre-wrap">
+                        {renderHighlightedParagraph(blk.text, displayFinding, isSelected)}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
 
         {/* RIGHT PANE: Filterable Explainable Confidence Cards */}
         <div className="lg:col-span-6 flex flex-col min-h-0 bg-slate-50">
           {/* Filter Pills */}
-          <div className="px-5 py-3 bg-white border-b border-slate-200 flex flex-wrap gap-1.5">
+          <div className="px-5 py-3 bg-white border-b border-slate-200 flex flex-wrap gap-1.5 shrink-0">
             {(
               [
                 ['ALL', `全部 (${data.counts.total})`],
@@ -347,7 +726,7 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
           </div>
 
           {/* Cards List */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-3.5">
+          <div ref={rightScrollRef} className="flex-1 overflow-y-auto p-5 space-y-3.5">
             {filteredFindings.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-400 bg-white rounded-xl border border-slate-200">
                 当前筛选条件下暂无审查项。
@@ -363,12 +742,15 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
                 return (
                   <div
                     key={f.id}
-                    onClick={() => selectFinding(f)}
+                    ref={(el) => {
+                      cardRefs.current[f.id] = el;
+                    }}
+                    onClick={() => selectFindingFromRight(f)}
                     className={`bg-white rounded-xl border border-l-4 p-4 cursor-pointer transition-all ${
-                      sm.border
+                      sm.cardBorder
                     } ${
                       isSelected
-                        ? 'border-blue-500 ring-2 ring-blue-100 shadow-md'
+                        ? 'border-blue-600 ring-2 ring-blue-200 shadow-md'
                         : 'border-slate-200 hover:border-slate-300 shadow-sm'
                     } ${isFP ? 'opacity-55' : ''}`}
                   >
@@ -387,6 +769,16 @@ export function ReviewPage({ taskId, onBack }: ReviewPageProps) {
                           <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
                             <Sparkles className="w-3 h-3" />
                             RAG 兜底发现
+                          </span>
+                        )}
+                        {f.block_id ? (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] bg-blue-50 text-blue-700 border border-blue-200 font-medium">
+                            <Crosshair className="w-3 h-3" />
+                            点击定位原文
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-100 text-slate-500">
+                            无原文段落
                           </span>
                         )}
                         {isFP && (
