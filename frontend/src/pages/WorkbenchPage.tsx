@@ -11,12 +11,14 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Square,
   Trash2,
   UploadCloud,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import { Pagination } from '../components/Pagination';
+import { ReAuditModal } from '../components/ReAuditModal';
 import type { DashboardData, DocTypeItem, RuleSet, TaskListItem } from '../types';
 
 interface WorkbenchPageProps {
@@ -67,6 +69,8 @@ export function WorkbenchPage({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
+  const [reAuditTarget, setReAuditTarget] = useState<TaskListItem | null>(null);
+  const [reAuditing, setReAuditing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const activeRuleSets = ruleSets.filter((r) => r.is_active);
@@ -139,21 +143,43 @@ export function WorkbenchPage({
     }
   };
 
-  const handleReAuditTask = async (t: TaskListItem) => {
+  const handleReAuditTask = (t: TaskListItem) => {
+    setReAuditTarget(t);
+  };
+
+  const handleConfirmReAudit = async (ruleSetIds: string[]) => {
+    if (!reAuditTarget) return;
+    setReAuditing(true);
+    try {
+      await api.reAuditTask(reAuditTarget.id, ruleSetIds);
+      const targetId = reAuditTarget.id;
+      const targetName = reAuditTarget.file_name;
+      setReAuditTarget(null);
+      notify('info', '已按所选规则集启动重新审查', `正在并发核查《${targetName}》`);
+      onRefresh();
+      onOpenDesensitization(targetId);
+    } catch (err) {
+      notify('error', '重新审查失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setReAuditing(false);
+    }
+  };
+
+  const handleCancelAuditTask = async (t: TaskListItem) => {
     const ok = await confirm({
-      title: '确认重新执行双引擎审查？',
-      description: `将保留《${t.file_name}》已确认的脱敏结果，直接按当前最新已发布的合规规则集与模型配置重新并发审查并刷新报告。`,
-      confirmText: '确认重新审查',
-      variant: 'primary',
+      title: '确认中止正在运行的审查任务？',
+      description: `将立即中止《${t.file_name}》的 AI 并发审查并退回至「待脱敏确认」状态，随后可调整规则集或模型重新发起审查。`,
+      confirmText: '确认中止审查',
+      variant: 'danger',
     });
     if (!ok) return;
     try {
-      await api.reAuditTask(t.id);
-      notify('info', '已启动重新审查', `正在并发核查《${t.file_name}》`);
+      await api.cancelAuditTask(t.id);
+      notify('warning', '已中止审查任务', `《${t.file_name}》已退回待脱敏确认状态`);
       onRefresh();
-      onOpenDesensitization(t.id);
+      loadTasks();
     } catch (err) {
-      notify('error', '重新审查失败', err instanceof Error ? err.message : undefined);
+      notify('error', '中止任务失败', err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -712,12 +738,22 @@ export function WorkbenchPage({
                           </button>
                         )}
                         {t.status === 'AUDITING' && (
-                          <button
-                            onClick={() => onOpenDesensitization(t.id)}
-                            className="text-xs font-medium text-blue-700 hover:text-blue-900 px-3 py-1.5"
-                          >
-                            查看进度
-                          </button>
+                          <>
+                            <button
+                              onClick={() => onOpenDesensitization(t.id)}
+                              className="text-xs font-medium text-blue-700 hover:text-blue-900 px-2.5 py-1.5"
+                            >
+                              查看进度
+                            </button>
+                            <button
+                              onClick={() => handleCancelAuditTask(t)}
+                              title="手动中止本次 AI 审查"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-medium"
+                            >
+                              <Square className="w-3 h-3" />
+                              中止
+                            </button>
+                          </>
                         )}
                         {t.status === 'COMPLETED' && (
                           <button
@@ -766,6 +802,16 @@ export function WorkbenchPage({
           }}
         />
       </div>
+
+      <ReAuditModal
+        open={Boolean(reAuditTarget)}
+        fileName={reAuditTarget?.file_name || ''}
+        ruleSets={ruleSets}
+        initialRuleSetIds={reAuditTarget?.rule_set_ids || []}
+        submitting={reAuditing}
+        onClose={() => setReAuditTarget(null)}
+        onConfirm={handleConfirmReAudit}
+      />
     </div>
   );
 }

@@ -23,10 +23,15 @@ class UpdateEntitiesRequest(BaseModel):
 
 
 class FindingReviewUpdate(BaseModel):
-    human_review_status: str  # ACCEPTED | OVERRIDDEN | FALSE_POSITIVE | PENDING
+    human_review_status: Optional[str] = None  # ACCEPTED | OVERRIDDEN | FALSE_POSITIVE | PENDING
     human_override_status: Optional[str] = None  # COMPLIANT | NON_COMPLIANT | MISSING | UNCERTAIN
-    human_notes: str = ""
+    human_notes: Optional[str] = None
     save_as_exception: bool = False
+    suggestion: Optional[str] = None
+
+
+class ReAuditRequest(BaseModel):
+    rule_set_ids: Optional[List[str]] = None
 
 
 class DocTypeCreate(BaseModel):
@@ -127,6 +132,9 @@ class SystemSettingsUpdate(BaseModel):
     llm_main_model: Optional[str] = None
     llm_verifier_model: Optional[str] = None
     llm_fast_model: Optional[str] = None
+    llm_max_concurrency: Optional[int] = None
+    llm_timeout_seconds: Optional[int] = None
+    audit_speed_mode: Optional[str] = None  # FAST | BALANCED | THOROUGH
     file_retention_days: Optional[int] = None
     auto_purge_enabled: Optional[bool] = None
     embedding_provider: Optional[str] = None  # LOCAL_HASH | OLLAMA | OPENAI_COMPAT
@@ -139,6 +147,7 @@ class LLMConnectionTestRequest(BaseModel):
     llm_api_key: Optional[str] = None
     llm_base_url: Optional[str] = None
     llm_main_model: Optional[str] = None
+    llm_verifier_model: Optional[str] = None
 
 
 class EmbeddingTestRequest(BaseModel):

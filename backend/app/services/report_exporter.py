@@ -427,21 +427,41 @@ def export_desensitized_text(
     return content.encode("utf-8")
 
 
+def _filter_findings_by_scope(
+    findings: List[AuditFinding], only_accepted: bool
+) -> List[AuditFinding]:
+    if not only_accepted:
+        return findings
+    accepted = [
+        f
+        for f in findings
+        if f.human_review_status == "ACCEPTED"
+        and (f.human_override_status or f.status) in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"}
+    ]
+    if not accepted:
+        raise ValueError("当前尚未采纳任何修改建议，请先在审阅台点击「采纳建议」后再按仅已采纳范围导出")
+    return accepted
+
+
 def export_summary_report_docx(
     task: AuditTask,
     findings: List[AuditFinding],
     mapping: Dict[str, str],
     output_path: Path,
     blocks: Optional[List[DocumentBlock]] = None,
+    only_accepted: bool = False,
 ) -> Path:
     """Generates a structured, executive-ready Word Compliance Audit Report with restored real entities."""
+    scoped_findings = _filter_findings_by_scope(findings, only_accepted)
     tag_to_section = build_block_tag_section_map(blocks)
+    title_suffix = "（仅已采纳意见）" if only_accepted else ""
     elements: List[Tuple[str, object]] = []
-    elements.append(("title", f"合规审查报告：{task.file_name}"))
+    elements.append(("title", f"合规审查报告{title_suffix}：{task.file_name}"))
     elements.append(
         (
             "p",
             f"文档类型：{task.doc_type}  |  我方立场：{task.party_stance}  |  "
+            f"导出范围：{'仅已采纳修改意见（共 ' + str(len(scoped_findings)) + ' 项）' if only_accepted else '全部有效审查结论'}  |  "
             f"审查模式：{'本地演示推理模式' if task.used_demo_mode else '外部商业大模型双引擎 + Verifier复核'}  |  "
             f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
         )
@@ -450,7 +470,7 @@ def export_summary_report_docx(
     counts = {"COMPLIANT": 0, "NON_COMPLIANT": 0, "MISSING": 0, "UNCERTAIN": 0}
     high_risk = 0
     low_conf = 0
-    for f in findings:
+    for f in scoped_findings:
         if f.human_review_status == "FALSE_POSITIVE":
             continue
         st = f.human_override_status or f.status
@@ -481,7 +501,7 @@ def export_summary_report_docx(
     elements.append(("h1", "二、重点风险与待整改项明细（已本地还原真实主体）"))
     risk_items = [
         f
-        for f in findings
+        for f in scoped_findings
         if f.human_review_status != "FALSE_POSITIVE"
         and (f.human_override_status or f.status) != "COMPLIANT"
     ]
@@ -523,7 +543,7 @@ def export_summary_report_docx(
     elements.append(("h1", "三、已核查合规项清单"))
     compliant_items = [
         f
-        for f in findings
+        for f in scoped_findings
         if f.human_review_status != "FALSE_POSITIVE"
         and (f.human_override_status or f.status) == "COMPLIANT"
     ]
@@ -551,8 +571,10 @@ def export_findings_csv(
     findings: List[AuditFinding],
     mapping: Dict[str, str],
     blocks: Optional[List[DocumentBlock]] = None,
+    only_accepted: bool = False,
 ) -> bytes:
     """Exports findings as UTF-8 BOM CSV (opens cleanly in Microsoft Excel without garbled Chinese)."""
+    scoped_findings = _filter_findings_by_scope(findings, only_accepted)
     tag_to_section = build_block_tag_section_map(blocks)
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -579,7 +601,7 @@ def export_findings_csv(
     sev_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     st_order = {"NON_COMPLIANT": 0, "MISSING": 1, "UNCERTAIN": 2, "COMPLIANT": 3}
     sorted_findings = sorted(
-        findings,
+        scoped_findings,
         key=lambda f: (
             st_order.get(f.human_override_status or f.status, 4),
             sev_order.get(f.severity, 3),
@@ -622,17 +644,19 @@ def export_printable_html_report(
     findings: List[AuditFinding],
     mapping: Dict[str, str],
     blocks: Optional[List[DocumentBlock]] = None,
+    only_accepted: bool = False,
 ) -> str:
     """
     Generates an executive A4-formatted HTML Compliance Report with @media print CSS
     and one-click Save-as-PDF button (crisp native CJK typography, zero server font issues).
     """
+    scoped_findings = _filter_findings_by_scope(findings, only_accepted)
     tag_to_section = build_block_tag_section_map(blocks)
     esc = html.escape
     counts = {"COMPLIANT": 0, "NON_COMPLIANT": 0, "MISSING": 0, "UNCERTAIN": 0}
     high_risk = 0
     low_conf = 0
-    active_findings = [f for f in findings if f.human_review_status != "FALSE_POSITIVE"]
+    active_findings = [f for f in scoped_findings if f.human_review_status != "FALSE_POSITIVE"]
 
     for f in active_findings:
         st = f.human_override_status or f.status
@@ -783,9 +807,10 @@ def export_printable_html_report(
   <div class="sheet">
     <div class="header">
       <div class="brand">法智合规 LEGALGUARD · 企业合同与方案 AI 合规审查报告</div>
-      <h1>{esc(task.file_name)}</h1>
+      <h1>{esc(task.file_name)}{'（仅已采纳意见）' if only_accepted else ''}</h1>
       <div class="meta">
         文档类型：{esc(task.doc_type)} &nbsp;|&nbsp; 我方立场：{esc(task.party_stance)} &nbsp;|&nbsp;
+        导出范围：{'仅已采纳修改建议' if only_accepted else '全部有效审查结论'} &nbsp;|&nbsp;
         审查模式：{'本地演示引擎' if task.used_demo_mode else '外部商业大模型双引擎 + Verifier 复核'} &nbsp;|&nbsp;
         生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}
       </div>

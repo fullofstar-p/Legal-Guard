@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import time
@@ -826,6 +827,9 @@ def get_system_settings(
         "llm_main_model": cfg.main_model,
         "llm_verifier_model": cfg.verifier_model,
         "llm_fast_model": cfg.fast_model,
+        "llm_max_concurrency": cfg.max_concurrency,
+        "llm_timeout_seconds": cfg.timeout_seconds,
+        "audit_speed_mode": cfg.audit_speed_mode,
         "file_retention_days": ret_days,
         "auto_purge_enabled": auto_purge_enabled,
         "last_purge_at": last_purge_at.value if last_purge_at else None,
@@ -932,29 +936,25 @@ def update_system_settings(
     return get_system_settings(admin, db)
 
 
-@router.post("/settings/test-connection")
-def test_llm_connection(
-    body: LLMConnectionTestRequest,
-    _admin: User = Depends(require_permission("settings:write")),
-    db: Session = Depends(get_db),
-):
-
-    cfg = load_llm_config(db)
-    api_key = (body.llm_api_key or "").strip() or cfg.api_key
-    base_url = ((body.llm_base_url or "").strip() or cfg.base_url).rstrip("/")
-    model = (body.llm_main_model or "").strip() or cfg.main_model
-
-    if not api_key:
-        return {
-            "ok": False,
-            "model": model,
-            "latency_ms": 0,
-            "reply_preview": "",
-            "error": "尚未填写 API Key，请先输入后再测试连通性（未填写时系统会自动使用本地演示引擎）",
-        }
-
+def _probe_single_llm_model(base_url: str, api_key: str, model: str) -> dict:
     url = f"{base_url}/chat/completions"
     t0 = time.perf_counter()
+    test_payload: dict = {
+        "model": model,
+        "max_tokens": 16,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "请仅回复 OK"}],
+    }
+    b_low = base_url.lower()
+    m_low = model.lower()
+    added_think = None
+    if "deepseek" in b_low or m_low.startswith("deepseek-") or "bigmodel" in b_low or m_low.startswith("glm-"):
+        test_payload["thinking"] = {"type": "disabled"}
+        added_think = "thinking"
+    elif "dashscope" in b_low or m_low.startswith("qwen"):
+        test_payload["enable_thinking"] = False
+        added_think = "enable_thinking"
+
     try:
         with httpx.Client(timeout=20) as client:
             resp = client.post(
@@ -963,13 +963,18 @@ def test_llm_connection(
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": model,
-                    "max_tokens": 16,
-                    "temperature": 0,
-                    "messages": [{"role": "user", "content": "请仅回复 OK"}],
-                },
+                json=test_payload,
             )
+            if resp.status_code in (400, 422) and added_think:
+                test_payload.pop(added_think, None)
+                resp = client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=test_payload,
+                )
             latency_ms = int((time.perf_counter() - t0) * 1000)
             if resp.status_code >= 400:
                 return {
@@ -980,7 +985,8 @@ def test_llm_connection(
                     "error": f"HTTP {resp.status_code}: {resp.text[:220]}",
                 }
             data = resp.json()
-            reply = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+            msg = data.get("choices", [{}])[0].get("message", {}) or {}
+            reply = (msg.get("content") or msg.get("reasoning_content") or "").strip()
             return {
                 "ok": True,
                 "model": model,
@@ -997,6 +1003,61 @@ def test_llm_connection(
             "reply_preview": "",
             "error": str(exc)[:220],
         }
+
+
+@router.post("/settings/test-connection")
+def test_llm_connection(
+    body: LLMConnectionTestRequest,
+    _admin: User = Depends(require_permission("settings:write")),
+    db: Session = Depends(get_db),
+):
+    cfg = load_llm_config(db)
+    api_key = (body.llm_api_key or "").strip() or cfg.api_key
+    base_url = ((body.llm_base_url or "").strip() or cfg.base_url).rstrip("/")
+    main_model = (body.llm_main_model or "").strip() or cfg.main_model
+    verifier_model = (body.llm_verifier_model or "").strip() or cfg.verifier_model or main_model
+
+    if not api_key:
+        err_msg = "尚未填写 API Key，请先输入后再测试连通性（未填写时系统会自动使用本地演示引擎）"
+        empty_main = {"ok": False, "model": main_model, "latency_ms": 0, "reply_preview": "", "error": err_msg}
+        empty_ver = {"ok": False, "model": verifier_model, "latency_ms": 0, "reply_preview": "", "error": err_msg}
+        return {
+            "ok": False,
+            "model": main_model,
+            "latency_ms": 0,
+            "reply_preview": "",
+            "error": err_msg,
+            "main_result": empty_main,
+            "verifier_result": empty_ver,
+        }
+
+    if verifier_model and verifier_model != main_model:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_main = pool.submit(_probe_single_llm_model, base_url, api_key, main_model)
+            f_ver = pool.submit(_probe_single_llm_model, base_url, api_key, verifier_model)
+            main_res = f_main.result()
+            ver_res = f_ver.result()
+        ver_res["reused_from_main"] = False
+    else:
+        main_res = _probe_single_llm_model(base_url, api_key, main_model)
+        ver_res = {**main_res, "reused_from_main": True}
+
+    all_ok = bool(main_res["ok"] and ver_res["ok"])
+    combined_errors = []
+    if not main_res["ok"]:
+        combined_errors.append(f"主模型({main_model})失败：{main_res['error']}")
+    if not ver_res["ok"] and not ver_res.get("reused_from_main"):
+        combined_errors.append(f"复核模型({verifier_model})失败：{ver_res['error']}")
+
+    return {
+        "ok": all_ok,
+        "model": main_model,
+        "latency_ms": max(main_res["latency_ms"], ver_res["latency_ms"]),
+        "reply_preview": main_res["reply_preview"],
+        "error": "；".join(combined_errors),
+        "main_result": main_res,
+        "verifier_result": ver_res,
+    }
 
 
 @router.post("/settings/test-embedding")

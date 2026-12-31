@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   EyeOff,
@@ -12,7 +13,9 @@ import {
   Lock,
   Pencil,
   Plus,
+  RefreshCw,
   ShieldCheck,
+  Square,
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -27,6 +30,7 @@ interface DesensitizationPageProps {
 
 const ENTITY_BADGE_COLOR: Record<string, string> = {
   ORG: 'bg-blue-100 text-blue-800 border-blue-200',
+  BRAND: 'bg-purple-100 text-purple-900 border-purple-200',
   PERSON: 'bg-purple-100 text-purple-800 border-purple-200',
   ACCOUNT: 'bg-rose-100 text-rose-800 border-rose-200',
   ID_CARD: 'bg-rose-100 text-rose-800 border-rose-200',
@@ -78,12 +82,19 @@ export function DesensitizationPage({
   const [showRaw, setShowRaw] = useState(false);
   const [newTerm, setNewTerm] = useState('');
   const [newPlaceholder, setNewPlaceholder] = useState('');
-  const [newTermType, setNewTermType] = useState<'ORG' | 'PERSON' | 'HEADER' | 'CUSTOM'>('ORG');
+  const [newTermType, setNewTermType] = useState<'BRAND' | 'ORG' | 'PERSON' | 'HEADER' | 'CUSTOM'>('ORG');
   const [saveToGlobal, setSaveToGlobal] = useState(true);
   const [editingEntityId, setEditingEntityId] = useState<string | null>(null);
   const [editingPlaceholder, setEditingPlaceholder] = useState('');
   const [auditing, setAuditing] = useState(false);
-  const [progress, setProgress] = useState({ pct: 0, message: '' });
+  const [cancelling, setCancelling] = useState(false);
+  const [progress, setProgress] = useState({
+    pct: 0,
+    message: '',
+    elapsedSeconds: 0,
+    speedMode: 'BALANCED',
+    modelName: '',
+  });
   const [error, setError] = useState('');
 
   const loadPreview = async () => {
@@ -114,22 +125,35 @@ export function DesensitizationPage({
       try {
         const st = await api.getTaskStatus(taskId);
         if (!active) return;
-        setProgress({ pct: st.progress_pct, message: st.progress_message });
+        setProgress((prev) => ({
+          pct: st.progress_pct,
+          message: st.progress_message,
+          elapsedSeconds: Math.max(prev.elapsedSeconds, st.elapsed_seconds ?? 0),
+          speedMode: st.audit_speed_mode || prev.speedMode,
+          modelName: st.llm_main_model || prev.modelName,
+        }));
         if (st.status === 'COMPLETED') {
           onAuditCompleted(taskId);
         } else if (st.status === 'FAILED') {
           setAuditing(false);
           setError(st.error_message || '审查任务执行失败');
+        } else if (st.status === 'AWAITING_CONFIRM') {
+          setAuditing(false);
+          loadPreview();
         }
       } catch (err) {
         console.error(err);
       }
     };
     poll();
-    const timer = setInterval(poll, 1000);
+    const pollTimer = setInterval(poll, 1000);
+    const tickTimer = setInterval(() => {
+      setProgress((prev) => ({ ...prev, elapsedSeconds: prev.elapsedSeconds + 1 }));
+    }, 1000);
     return () => {
       active = false;
-      clearInterval(timer);
+      clearInterval(pollTimer);
+      clearInterval(tickTimer);
     };
   }, [auditing, taskId, onAuditCompleted]);
 
@@ -242,6 +266,35 @@ export function DesensitizationPage({
     }
   };
 
+  const handleRedetect = async () => {
+    const ok = await confirm({
+      title: '按最新规则重新识别脱敏？',
+      description:
+        '系统将使用最新脱敏识别规则与全局敏感词/白名单重新扫描当前文档，自动清理旧版误识别词条，并保留您手动补充的脱敏项。',
+      confirmText: '立即重新识别',
+      variant: 'primary',
+    });
+    if (!ok) return;
+
+    setUpdating(true);
+    setError('');
+    try {
+      const updated = await api.redetectDesensitization(taskId);
+      setData(updated);
+      notify(
+        'success',
+        '已按最新规则重新识别完成',
+        `当前共识别 ${updated.entities.length} 项实体`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '重新识别失败';
+      setError(msg);
+      notify('error', '重新识别失败', msg);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
   const handleConfirmAndAudit = async () => {
     const activeCnt = (data?.entities || []).filter((e) => e.enabled).length;
     const ok = await confirm({
@@ -254,7 +307,13 @@ export function DesensitizationPage({
 
     setError('');
     setAuditing(true);
-    setProgress({ pct: 8, message: '脱敏已人工确认放行，正在启动 Checklist + RAG 双引擎...' });
+    setProgress({
+      pct: 8,
+      message: '脱敏已人工确认放行，正在启动 Checklist + RAG 双引擎...',
+      elapsedSeconds: 0,
+      speedMode: 'BALANCED',
+      modelName: '',
+    });
     try {
       await api.confirmAndAudit(taskId);
       notify('info', '脱敏已放行，双引擎合规审查启动中');
@@ -263,6 +322,27 @@ export function DesensitizationPage({
       const msg = err instanceof Error ? err.message : '启动审查失败';
       setError(msg);
       notify('error', '启动审查失败', msg);
+    }
+  };
+
+  const handleCancelAudit = async () => {
+    const ok = await confirm({
+      title: '确认中止当前 AI 合规审查？',
+      description: '中止后将退回脱敏确认页面，您可返回工作台更换规则集或在「模型网关」切换速度模式/模型后重新发起审查。',
+      confirmText: '确认中止审查',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    setCancelling(true);
+    try {
+      await api.cancelAuditTask(taskId);
+      setAuditing(false);
+      notify('warning', '已中止 AI 审查', '任务已安全退回至脱敏确认阶段');
+      await loadPreview();
+    } catch (err) {
+      notify('error', '中止审查失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -283,6 +363,12 @@ export function DesensitizationPage({
   }
 
   if (auditing) {
+    const speedLabel =
+      progress.speedMode === 'FAST'
+        ? '极速模式'
+        : progress.speedMode === 'THOROUGH'
+        ? '深度复核模式'
+        : '均衡加速模式';
     return (
       <div className="max-w-2xl mx-auto mt-16 bg-white rounded-2xl border border-slate-200 p-8 shadow-sm text-center space-y-5">
         <div className="w-14 h-14 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center mx-auto text-blue-600">
@@ -291,6 +377,20 @@ export function DesensitizationPage({
         <div>
           <h2 className="text-lg font-bold text-slate-900">正在执行双引擎合规审查与二次复核</h2>
           <p className="text-sm text-slate-500 mt-1">{progress.message || '准备中...'}</p>
+          <div className="flex flex-wrap items-center justify-center gap-2 mt-3 text-xs">
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-50 text-blue-800 border border-blue-200 font-medium">
+              <Clock className="w-3.5 h-3.5" />
+              已耗时 {progress.elapsedSeconds} 秒
+            </span>
+            <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-medium">
+              {speedLabel}
+            </span>
+            {progress.modelName && (
+              <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono text-[11px]">
+                {progress.modelName}
+              </span>
+            )}
+          </div>
         </div>
         <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
           <div
@@ -311,6 +411,28 @@ export function DesensitizationPage({
             <div className="font-semibold text-slate-800">3. 防幻觉锚定 & Verifier</div>
             <div className="text-slate-500 mt-0.5">校验原文存在性并计算多维置信度</div>
           </div>
+        </div>
+        <div className="pt-2 flex items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+          >
+            后台运行，返回工作台
+          </button>
+          <button
+            type="button"
+            disabled={cancelling}
+            onClick={handleCancelAudit}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-xs font-semibold"
+          >
+            {cancelling ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Square className="w-3.5 h-3.5" />
+            )}
+            中止审查
+          </button>
         </div>
       </div>
     );
@@ -344,6 +466,14 @@ export function DesensitizationPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleRedetect}
+            disabled={updating}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 text-xs font-semibold transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${updating ? 'animate-spin' : ''}`} />
+            按最新规则重新识别
+          </button>
           <a
             href={`/api/tasks/${taskId}/export/desensitized-txt`}
             onClick={() => notify('info', '正在导出脱敏纯文本 (.txt)...')}
@@ -460,10 +590,13 @@ export function DesensitizationPage({
               <select
                 value={newTermType}
                 onChange={(e) =>
-                  setNewTermType(e.target.value as 'ORG' | 'PERSON' | 'HEADER' | 'CUSTOM')
+                  setNewTermType(
+                    e.target.value as 'BRAND' | 'ORG' | 'PERSON' | 'HEADER' | 'CUSTOM'
+                  )
                 }
                 className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700"
               >
+                <option value="BRAND">品牌核心词</option>
                 <option value="ORG">公司机构</option>
                 <option value="PERSON">自然人</option>
                 <option value="HEADER">页眉标识</option>

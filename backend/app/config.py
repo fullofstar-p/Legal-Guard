@@ -27,8 +27,9 @@ class Settings(BaseSettings):
     llm_main_model: str = "deepseek-flash"
     llm_verifier_model: str = "deepseek-v4-pro"
     llm_fast_model: str = "deepseek-flash"
-    llm_timeout_seconds: int = 60
-    llm_max_concurrency: int = 4
+    llm_timeout_seconds: int = 90
+    llm_max_concurrency: int = 8
+    audit_speed_mode: str = "BALANCED"  # FAST | BALANCED | THOROUGH
 
     @property
     def data_path(self) -> Path:

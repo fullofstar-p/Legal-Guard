@@ -229,6 +229,7 @@ function AppContent() {
         {view.type === 'review' && (
           <ReviewPage
             taskId={view.taskId}
+            ruleSets={ruleSets}
             docTypes={docTypes}
             onBack={() => {
               loadGlobalData();

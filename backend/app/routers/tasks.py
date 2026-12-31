@@ -6,7 +6,7 @@ from typing import List, Optional, Tuple
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from sqlalchemy.orm import Session
 
@@ -32,9 +32,14 @@ from app.models import (
     SystemSetting,
     User,
 )
-from app.schemas import BatchDeleteRequest, FindingReviewUpdate, UpdateEntitiesRequest
+from app.schemas import BatchDeleteRequest, FindingReviewUpdate, ReAuditRequest, UpdateEntitiesRequest
 from app.security import decrypt_mapping, encrypt_mapping
-from app.services.audit_engine import run_dual_engine_audit
+from app.services.audit_engine import (
+    clear_task_cancel,
+    get_task_elapsed_seconds,
+    request_task_cancel,
+    run_dual_engine_audit,
+)
 from app.services.confidence import verify_quote_grounding
 from app.services.desensitizer import (
     CATEGORY_LABELS,
@@ -563,6 +568,95 @@ def update_desensitization_entities(
     return get_desensitization_preview(task_id, user, db)
 
 
+def _redetect_task_desensitization(db: Session, task: AuditTask) -> List[DetectedEntity]:
+    """Re-run latest desensitization rules on an existing task while preserving MANUAL entities."""
+    if not task or not task.vault:
+        raise HTTPException(status_code=404, detail="未找到任务或脱敏数据")
+    if task.status == "AUDITING":
+        raise HTTPException(status_code=400, detail="当前任务正在审查中，请等待审查完成后再重新识别")
+
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task.id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
+    raw_texts = [b.raw_text for b in blocks]
+    block_types = [b.block_type for b in blocks]
+    full_text = "\n".join(raw_texts)
+
+    terms = db.query(CustomSensitiveTerm).all()
+    custom_terms = [(t.term, t.entity_type) for t in terms if not t.is_whitelist]
+    whitelist = [t.term for t in terms if t.is_whitelist]
+
+    prev_entities = dicts_to_entities(json.loads(task.vault.entities_json or "[]"))
+    manual_entities = [e for e in prev_entities if e.source == "MANUAL" and e.original]
+
+    masked_texts, entities, mapping = detect_and_mask_blocks(
+        raw_texts,
+        amount_strategy=task.amount_strategy or "RANGE",
+        custom_terms=custom_terms,
+        whitelist=whitelist,
+        block_types=block_types,
+    )
+
+    if manual_entities:
+        existing_by_orig = {e.original: e for e in entities}
+        for idx, m_ent in enumerate(manual_entities, start=1):
+            if m_ent.original in existing_by_orig:
+                target = existing_by_orig[m_ent.original]
+                target.placeholder = m_ent.placeholder or target.placeholder
+                target.enabled = m_ent.enabled
+                target.source = "MANUAL"
+            else:
+                entities.append(
+                    DetectedEntity(
+                        id=m_ent.id or f"ent_manual_{idx}",
+                        original=m_ent.original,
+                        placeholder=m_ent.placeholder,
+                        entity_type=m_ent.entity_type or "CUSTOM",
+                        category_label=m_ent.category_label
+                        or CATEGORY_LABELS.get(m_ent.entity_type or "CUSTOM", "自定义敏感词"),
+                        count=max(1, full_text.count(m_ent.original)),
+                        enabled=m_ent.enabled,
+                        source="MANUAL",
+                    )
+                )
+        masked_texts, mapping = apply_entity_list(raw_texts, entities)
+
+    for blk, masked in zip(blocks, masked_texts):
+        blk.desensitized_text = masked
+
+    task.vault.encrypted_mapping = encrypt_mapping(mapping)
+    task.vault.entities_json = json.dumps(entities_to_dicts(entities), ensure_ascii=False)
+
+    if task.status in {"COMPLETED", "FAILED"}:
+        db.query(AuditFinding).filter(AuditFinding.task_id == task.id).delete(
+            synchronize_session=False
+        )
+        task.vault.confirmed_at = None
+        task.status = "AWAITING_CONFIRM"
+        task.progress_pct = 25
+        task.progress_message = "已按最新规则重新识别脱敏，请重新确认放行后审查"
+
+    db.commit()
+    return entities
+
+
+@router.post("/{task_id}/desensitization/redetect")
+def redetect_desensitization(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    task = db.get(AuditTask, task_id)
+    if not task or not task.vault:
+        raise HTTPException(status_code=404, detail="未找到任务或脱敏数据")
+    assert_task_access(task, user, db)
+    _redetect_task_desensitization(db, task)
+    return get_desensitization_preview(task_id, user, db)
+
+
 @router.post("/{task_id}/confirm-and-audit")
 def confirm_desensitization_and_start_audit(
     task_id: str,
@@ -591,10 +685,11 @@ def confirm_desensitization_and_start_audit(
 def re_audit_task(
     task_id: str,
     background_tasks: BackgroundTasks,
+    body: Optional[ReAuditRequest] = Body(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Re-run dual-engine audit on an already desensitization-confirmed task (e.g. after rule/model update)."""
+    """Re-run dual-engine audit on an already desensitization-confirmed task, optionally switching rule sets."""
     task = db.get(AuditTask, task_id)
     if not task or not task.vault:
         raise HTTPException(status_code=404, detail="未找到审查任务")
@@ -602,6 +697,24 @@ def re_audit_task(
     if not task.vault.confirmed_at:
         raise HTTPException(status_code=400, detail="该任务尚未完成脱敏放行确认，请先进入脱敏网关确认")
 
+    if body and body.rule_set_ids is not None:
+        parsed_ids = _parse_rule_set_ids(None, body.rule_set_ids)
+        if not parsed_ids:
+            raise HTTPException(status_code=400, detail="请至少选择一个合规规则集")
+        valid_sets: List[RuleSet] = []
+        for rid in parsed_ids:
+            rs = db.get(RuleSet, rid)
+            if rs:
+                valid_sets.append(rs)
+        if not valid_sets:
+            raise HTTPException(status_code=404, detail="未找到指定的合规规则集")
+        valid_rs_ids = [rs.id for rs in valid_sets]
+        task.rule_set_id = valid_sets[0].id
+        task.rule_set_ids_json = json.dumps(valid_rs_ids, ensure_ascii=False)
+        task.doc_type = valid_sets[0].doc_type
+        task.party_stance = valid_sets[0].party_stance
+
+    clear_task_cancel(task.id)
     task.status = "AUDITING"
     task.error_message = ""
     task.progress_pct = 8
@@ -610,6 +723,29 @@ def re_audit_task(
 
     background_tasks.add_task(_run_audit_background, task.id)
     return {"task_id": task.id, "status": task.status}
+
+
+@router.post("/{task_id}/cancel")
+def cancel_audit_task(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Cooperatively cancels a running AUDITING task and returns it cleanly to AWAITING_CONFIRM."""
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
+    if task.status != "AUDITING":
+        return {"task_id": task.id, "status": task.status, "cancelled": False}
+
+    request_task_cancel(task.id)
+    task.status = "AWAITING_CONFIRM"
+    task.error_message = ""
+    task.progress_pct = 25
+    task.progress_message = "审查已由人工手动中止，可调整规则集或模型后重新发起审查"
+    db.commit()
+    return {"task_id": task.id, "status": task.status, "cancelled": True}
 
 
 @router.get("/{task_id}/status")
@@ -622,6 +758,7 @@ def get_task_status(
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
+    cfg = load_llm_config(db)
     return {
         "id": task.id,
         "status": task.status,
@@ -629,6 +766,9 @@ def get_task_status(
         "progress_message": task.progress_message,
         "error_message": task.error_message,
         "used_demo_mode": task.used_demo_mode,
+        "elapsed_seconds": get_task_elapsed_seconds(task.id) or 0,
+        "audit_speed_mode": cfg.audit_speed_mode,
+        "llm_main_model": cfg.main_model if cfg.api_key else "本地演示引擎",
     }
 
 
@@ -807,63 +947,73 @@ def review_finding(
     prev_review_status = finding.human_review_status
     prev_notes = finding.human_notes
 
-    finding.human_review_status = body.human_review_status
-    if body.human_override_status:
-        finding.human_override_status = body.human_override_status
-    elif body.human_review_status in {"PENDING", "ACCEPTED", "FALSE_POSITIVE"}:
-        finding.human_override_status = None
-    finding.human_notes = "" if body.human_review_status == "PENDING" else body.human_notes
+    if body.suggestion is not None:
+        finding.suggestion = body.suggestion.strip()
 
-    # Close the continuous-improvement feedback loop (requires tasks:review or kb:write)
     saved_exception = False
     removed_exception = False
-    can_manage_exc = user_has_permission(user, "tasks:review", db) or user_has_permission(
-        user, "kb:write", db
-    )
-    if (
-        body.human_review_status == "FALSE_POSITIVE"
-        and body.save_as_exception
-        and finding.rule_id
-        and can_manage_exc
-    ):
-        db.add(
-            RuleFeedbackExample(
-                rule_id=finding.rule_id,
-                quoted_text=finding.quoted_text or "(条款缺失类误报)",
-                reason=body.human_notes or "法务人工复核确认为业务可接受例外",
-                example_type="FALSE_POSITIVE_EXCEPTION",
-                created_by=user.display_name,
-            )
+    if body.human_review_status is not None:
+        finding.human_review_status = body.human_review_status
+        if body.human_override_status:
+            finding.human_override_status = body.human_override_status
+        elif body.human_review_status in {"PENDING", "ACCEPTED", "FALSE_POSITIVE"}:
+            finding.human_override_status = None
+        if body.human_notes is not None:
+            finding.human_notes = "" if body.human_review_status == "PENDING" else body.human_notes
+        elif body.human_review_status == "PENDING":
+            finding.human_notes = ""
+
+        # Close the continuous-improvement feedback loop (requires tasks:review or kb:write)
+        can_manage_exc = user_has_permission(user, "tasks:review", db) or user_has_permission(
+            user, "kb:write", db
         )
-        saved_exception = True
-    elif (
-        body.human_review_status == "PENDING"
-        and prev_review_status == "FALSE_POSITIVE"
-        and finding.rule_id
-        and can_manage_exc
-    ):
-        # Undo false-positive marking: also withdraw the most recently precipitated matching exception
-        expected_quote = finding.quoted_text or "(条款缺失类误报)"
-        expected_reason = prev_notes or "法务人工复核确认为业务可接受例外"
-        matched_exc = (
-            db.query(RuleFeedbackExample)
-            .filter(
-                RuleFeedbackExample.rule_id == finding.rule_id,
-                RuleFeedbackExample.quoted_text == expected_quote,
-                RuleFeedbackExample.reason == expected_reason,
+        if (
+            body.human_review_status == "FALSE_POSITIVE"
+            and body.save_as_exception
+            and finding.rule_id
+            and can_manage_exc
+        ):
+            db.add(
+                RuleFeedbackExample(
+                    rule_id=finding.rule_id,
+                    quoted_text=finding.quoted_text or "(条款缺失类误报)",
+                    reason=(body.human_notes or "") or "法务人工复核确认为业务可接受例外",
+                    example_type="FALSE_POSITIVE_EXCEPTION",
+                    created_by=user.display_name,
+                )
             )
-            .order_by(RuleFeedbackExample.created_at.desc())
-            .first()
-        )
-        if matched_exc:
-            db.delete(matched_exc)
-            removed_exception = True
+            saved_exception = True
+        elif (
+            body.human_review_status == "PENDING"
+            and prev_review_status == "FALSE_POSITIVE"
+            and finding.rule_id
+            and can_manage_exc
+        ):
+            # Undo false-positive marking: also withdraw the most recently precipitated matching exception
+            expected_quote = finding.quoted_text or "(条款缺失类误报)"
+            expected_reason = prev_notes or "法务人工复核确认为业务可接受例外"
+            matched_exc = (
+                db.query(RuleFeedbackExample)
+                .filter(
+                    RuleFeedbackExample.rule_id == finding.rule_id,
+                    RuleFeedbackExample.quoted_text == expected_quote,
+                    RuleFeedbackExample.reason == expected_reason,
+                )
+                .order_by(RuleFeedbackExample.created_at.desc())
+                .first()
+            )
+            if matched_exc:
+                db.delete(matched_exc)
+                removed_exception = True
+    elif body.human_notes is not None:
+        finding.human_notes = body.human_notes
 
     db.commit()
     return {
         "ok": True,
         "saved_exception": saved_exception,
         "removed_exception": removed_exception,
+        "suggestion": finding.suggestion,
     }
 
 
@@ -898,6 +1048,7 @@ def accept_high_confidence_findings(
 @router.get("/{task_id}/export/report-html")
 def download_printable_html_report(
     task_id: str,
+    scope: str = Query("all"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -905,6 +1056,7 @@ def download_printable_html_report(
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
+    only_accepted = scope.strip().lower() == "accepted"
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     blocks = (
         db.query(DocumentBlock)
@@ -913,13 +1065,19 @@ def download_printable_html_report(
         .all()
     )
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
-    html_str = export_printable_html_report(task, findings, mapping, blocks=blocks)
+    try:
+        html_str = export_printable_html_report(
+            task, findings, mapping, blocks=blocks, only_accepted=only_accepted
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return HTMLResponse(content=html_str)
 
 
 @router.get("/{task_id}/export/findings-csv")
 def download_findings_csv(
     task_id: str,
+    scope: str = Query("all"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -927,6 +1085,7 @@ def download_findings_csv(
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
+    only_accepted = scope.strip().lower() == "accepted"
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     blocks = (
         db.query(DocumentBlock)
@@ -935,9 +1094,15 @@ def download_findings_csv(
         .all()
     )
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
-    csv_bytes = export_findings_csv(task, findings, mapping, blocks=blocks)
+    try:
+        csv_bytes = export_findings_csv(
+            task, findings, mapping, blocks=blocks, only_accepted=only_accepted
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     stem = Path(task.file_name).stem
-    encoded = quote(f"{stem}_合规审查台账.csv")
+    suffix_name = "已采纳合规审查台账.csv" if only_accepted else "合规审查台账.csv"
+    encoded = quote(f"{stem}_{suffix_name}")
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
@@ -1077,6 +1242,7 @@ def download_desensitized_txt(
 @router.get("/{task_id}/export/report-docx")
 def download_summary_report(
     task_id: str,
+    scope: str = Query("all"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1085,6 +1251,7 @@ def download_summary_report(
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
 
+    only_accepted = scope.strip().lower() == "accepted"
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     blocks = (
         db.query(DocumentBlock)
@@ -1095,10 +1262,16 @@ def download_summary_report(
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
 
     stem = Path(task.file_name).stem
-    out_file = settings.data_path / "exports" / f"{task_id}_report.docx"
-    export_summary_report_docx(task, findings, mapping, out_file, blocks=blocks)
+    suffix_tag = "accepted_report" if only_accepted else "report"
+    out_file = settings.data_path / "exports" / f"{task_id}_{suffix_tag}.docx"
+    try:
+        export_summary_report_docx(
+            task, findings, mapping, out_file, blocks=blocks, only_accepted=only_accepted
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    download_name = f"{stem}_合规审查报告.docx"
+    download_name = f"{stem}_{'已采纳合规审查报告' if only_accepted else '合规审查报告'}.docx"
     encoded = quote(download_name)
     return FileResponse(
         path=str(out_file),

@@ -15,6 +15,7 @@ import {
   Flag,
   HelpCircle,
   Loader2,
+  Pencil,
   Printer,
   RefreshCw,
   Scale,
@@ -22,13 +23,16 @@ import {
   ShieldCheck,
   Sparkles,
   Undo2,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
-import type { AuditFinding, DocTypeItem, ReviewWorkspaceData } from '../types';
+import { ReAuditModal } from '../components/ReAuditModal';
+import type { AuditFinding, DocTypeItem, ReviewWorkspaceData, RuleSet } from '../types';
 
 interface ReviewPageProps {
   taskId: string;
+  ruleSets?: RuleSet[];
   docTypes?: DocTypeItem[];
   onBack: () => void;
   onReAuditStarted?: (taskId: string) => void;
@@ -226,7 +230,13 @@ function ConfidenceBadge({ finding }: { finding: AuditFinding }) {
   );
 }
 
-export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: ReviewPageProps) {
+export function ReviewPage({
+  taskId,
+  ruleSets = [],
+  docTypes = [],
+  onBack,
+  onReAuditStarted,
+}: ReviewPageProps) {
   const docTypeName = (code: string) => docTypes.find((d) => d.code === code)?.name || code;
   const { notify, confirm } = useFeedback();
   const [data, setData] = useState<ReviewWorkspaceData | null>(null);
@@ -239,6 +249,12 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
   const [fpReason, setFpReason] = useState('');
   const [fpSaveException, setFpSaveException] = useState(true);
   const [docSearch, setDocSearch] = useState('');
+  const [exportScope, setExportScope] = useState<'all' | 'accepted'>('all');
+  const [editingSuggestionId, setEditingSuggestionId] = useState<string | null>(null);
+  const [editingSuggestionText, setEditingSuggestionText] = useState('');
+  const [savingSuggestion, setSavingSuggestion] = useState(false);
+  const [showReAuditModal, setShowReAuditModal] = useState(false);
+  const [reAuditing, setReAuditing] = useState(false);
 
   const leftScrollRef = useRef<HTMLDivElement | null>(null);
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
@@ -453,6 +469,26 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
     }
   };
 
+  const handleSaveSuggestion = async (f: AuditFinding) => {
+    const trimmed = editingSuggestionText.trim();
+    if (!trimmed) {
+      notify('warning', '修改建议内容不能为空');
+      return;
+    }
+    setSavingSuggestion(true);
+    try {
+      await api.updateFindingReview(taskId, f.id, { suggestion: trimmed });
+      setEditingSuggestionId(null);
+      setEditingSuggestionText('');
+      await loadData();
+      notify('success', '修改建议已保存', '导出原生批注 Word、汇总报告及台账将自动采用最新措辞');
+    } catch (err) {
+      notify('error', '保存修改建议失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingSuggestion(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="h-full flex items-center justify-center text-slate-500 gap-2">
@@ -465,6 +501,14 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
   if (!data) return null;
 
   const activeAnchoredIndex = anchoredFindings.findIndex((f) => f.id === activeFindingId);
+  const actionableFindings = data.findings.filter((f) => f.status !== 'COMPLIANT');
+  const reviewedCount = actionableFindings.filter((f) => f.human_review_status !== 'PENDING').length;
+  const acceptedCount = data.findings.filter(
+    (f) => f.human_review_status === 'ACCEPTED' && f.effective_status !== 'COMPLIANT'
+  ).length;
+  const effectiveExportScope: 'all' | 'accepted' =
+    exportScope === 'accepted' && acceptedCount > 0 ? 'accepted' : 'all';
+  const scopeQs = effectiveExportScope === 'accepted' ? '?scope=accepted' : '';
 
   return (
     <div className="h-full flex flex-col">
@@ -510,62 +554,100 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
                 </span>
               )}
             </div>
-            {/* Four-state counters */}
-            <div className="flex items-center gap-3 mt-1 text-xs">
+            {/* Four-state counters + Review Progress */}
+            <div className="flex flex-wrap items-center gap-2.5 mt-1 text-xs">
               <span className="text-emerald-700 font-medium">合规 {data.counts.compliant}</span>
               <span className="text-rose-700 font-semibold">不合规 {data.counts.non_compliant}</span>
               <span className="text-orange-700 font-semibold">条款缺失 {data.counts.missing}</span>
               <span className="text-amber-700 font-semibold">存疑待核 {data.counts.uncertain}</span>
+              {actionableFindings.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200 font-medium text-[11px]">
+                  复核进度 {reviewedCount} / {actionableFindings.length}
+                  {acceptedCount > 0 ? ` · 已采纳 ${acceptedCount}` : ''}
+                </span>
+              )}
               <span className="text-slate-400">· 已在本地自动还原真实主体名称</span>
             </div>
           </div>
         </div>
 
-        {/* Export & Re-Audit Buttons */}
-        <div className="flex items-center gap-2">
+        {/* Export Scope Switcher & Export / Re-Audit Buttons */}
+        <div className="flex flex-wrap items-center gap-2">
+          {acceptedCount > 0 && (
+            <div
+              className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200 text-[11px]"
+              title="切换右侧所有报告与批注的导出范围"
+            >
+              <button
+                type="button"
+                onClick={() => setExportScope('all')}
+                className={`px-2 py-1 rounded-md font-medium transition-colors ${
+                  effectiveExportScope === 'all'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                导出全部
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportScope('accepted')}
+                className={`px-2 py-1 rounded-md font-semibold transition-colors ${
+                  effectiveExportScope === 'accepted'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-indigo-700 hover:text-indigo-900'
+                }`}
+              >
+                仅已采纳 ({acceptedCount})
+              </button>
+            </div>
+          )}
           <button
-            onClick={async () => {
-              const ok = await confirm({
-                title: '按最新规则集与模型重新审查？',
-                description: `将复用《${data.task.file_name}》已确认的本地脱敏文本，重新并发执行 Checklist + RAG 双引擎审查并更新当前报告。`,
-                confirmText: '确认重新审查',
-                variant: 'primary',
-              });
-              if (!ok) return;
-              try {
-                await api.reAuditTask(taskId);
-                notify('info', '已启动重新审查', '正在实时执行并发审查...');
-                if (onReAuditStarted) {
-                  onReAuditStarted(taskId);
-                } else {
-                  onBack();
-                }
-              } catch (err) {
-                notify('error', '重新审查失败', err instanceof Error ? err.message : undefined);
-              }
-            }}
+            onClick={() => setShowReAuditModal(true)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             重新审查
           </button>
           <a
-            href={`/api/tasks/${taskId}/export/report-html`}
+            href={`/api/tasks/${taskId}/export/report-html${scopeQs}`}
             target="_blank"
             rel="noreferrer"
-            onClick={() => notify('info', '已在新标签页打开 A4 排版级 PDF 报告预览')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+            onClick={() =>
+              notify(
+                'info',
+                effectiveExportScope === 'accepted'
+                  ? `已打开仅含已采纳项 (${acceptedCount}) 的 PDF 报告预览`
+                  : '已在新标签页打开 A4 排版级 PDF 报告预览'
+              )
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium ${
+              effectiveExportScope === 'accepted'
+                ? 'border-indigo-300 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800'
+                : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
           >
             <Printer className="w-3.5 h-3.5" />
-            打印 / PDF 报告
+            {effectiveExportScope === 'accepted' ? '已采纳 PDF' : '打印 / PDF 报告'}
           </a>
           <a
-            href={`/api/tasks/${taskId}/export/findings-csv`}
-            onClick={() => notify('info', '正在导出 Excel 兼容 CSV 风险台账...')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+            href={`/api/tasks/${taskId}/export/findings-csv${scopeQs}`}
+            onClick={() =>
+              notify(
+                'info',
+                effectiveExportScope === 'accepted'
+                  ? '正在导出仅含已采纳意见的 Excel 风险台账...'
+                  : '正在导出 Excel 兼容 CSV 风险台账...'
+              )
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium ${
+              effectiveExportScope === 'accepted'
+                ? 'border-indigo-300 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800'
+                : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            Excel 台账
+            {effectiveExportScope === 'accepted' ? '已采纳台账' : 'Excel 台账'}
           </a>
           <a
             href={`/api/tasks/${taskId}/export/desensitized`}
@@ -576,44 +658,51 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
             脱敏原格式
           </a>
           <a
-            href={`/api/tasks/${taskId}/export/report-docx`}
+            href={`/api/tasks/${taskId}/export/report-docx${scopeQs}`}
             title="独立的合规审查汇总报告（纯表格与结论，不含原稿批注）"
-            onClick={() => notify('info', '正在生成并下载汇总报告 Word...')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+            onClick={() =>
+              notify(
+                'info',
+                effectiveExportScope === 'accepted'
+                  ? '正在生成并下载仅含已采纳意见的汇总报告 Word...'
+                  : '正在生成并下载汇总报告 Word...'
+              )
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium ${
+              effectiveExportScope === 'accepted'
+                ? 'border-indigo-300 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800'
+                : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
           >
             <Download className="w-3.5 h-3.5" />
-            汇总报告 Word
+            {effectiveExportScope === 'accepted' ? '已采纳报告 Word' : '汇总报告 Word'}
           </a>
-          {data.task.can_export_annotated_docx &&
-            data.findings.some(
-              (f) => f.human_review_status === 'ACCEPTED' && f.effective_status !== 'COMPLIANT'
-            ) && (
-              <a
-                href={`/api/tasks/${taskId}/export/annotated-docx?scope=accepted`}
-                title="仅将已点击「采纳建议」的审查意见以 Word 原生批注回写至原稿"
-                onClick={() => notify('info', '正在生成并下载仅含已采纳意见的原生批注 Word...')}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-semibold"
-              >
-                <Download className="w-3.5 h-3.5" />
-                已采纳批注 Word (
-                {
-                  data.findings.filter(
-                    (f) =>
-                      f.human_review_status === 'ACCEPTED' && f.effective_status !== 'COMPLIANT'
-                  ).length
-                }
-                )
-              </a>
-            )}
           {data.task.can_export_annotated_docx && (
             <a
-              href={`/api/tasks/${taskId}/export/annotated-docx`}
-              title="将全部未标误报的风险意见以 Word 原生批注回写至原稿"
-              onClick={() => notify('info', '正在生成并下载带原生批注的原稿 Word...')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
+              href={`/api/tasks/${taskId}/export/annotated-docx${scopeQs}`}
+              title={
+                effectiveExportScope === 'accepted'
+                  ? '仅将已点击「采纳建议」的审查意见以 Word 原生批注回写至原稿'
+                  : '将全部未标误报的风险意见以 Word 原生批注回写至原稿'
+              }
+              onClick={() =>
+                notify(
+                  'info',
+                  effectiveExportScope === 'accepted'
+                    ? '正在生成并下载仅含已采纳意见的原生批注 Word...'
+                    : '正在生成并下载带原生批注的原稿 Word...'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-white text-xs font-semibold shadow-sm ${
+                effectiveExportScope === 'accepted'
+                  ? 'bg-indigo-600 hover:bg-indigo-700'
+                  : 'bg-blue-600 hover:bg-blue-700'
+              }`}
             >
               <Download className="w-3.5 h-3.5" />
-              原稿带批注 Word
+              {effectiveExportScope === 'accepted'
+                ? `已采纳批注 Word (${acceptedCount})`
+                : '原稿带批注 Word'}
             </a>
           )}
         </div>
@@ -990,10 +1079,70 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
                     {/* Analysis & Suggestion */}
                     <p className="mt-2.5 text-xs text-slate-700 leading-relaxed">{f.analysis}</p>
 
-                    {f.effective_status !== 'COMPLIANT' && f.suggestion && (
-                      <div className="mt-2.5 p-2.5 rounded-lg bg-blue-50/70 border border-blue-100 text-xs text-blue-950">
-                        <span className="font-semibold text-blue-800">修改建议：</span>
-                        {f.suggestion}
+                    {f.effective_status !== 'COMPLIANT' && (f.suggestion || editingSuggestionId === f.id) && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-2.5 p-2.5 rounded-lg bg-blue-50/70 border border-blue-100 text-xs text-blue-950"
+                      >
+                        {editingSuggestionId === f.id ? (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-blue-800">编辑修改建议（保存后导出批注与报告同步更新）</span>
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={editingSuggestionText}
+                              onChange={(e) => setEditingSuggestionText(e.target.value)}
+                              className="w-full rounded-lg border border-blue-300 bg-white p-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <button
+                                type="button"
+                                disabled={savingSuggestion}
+                                onClick={() => {
+                                  setEditingSuggestionId(null);
+                                  setEditingSuggestionText('');
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"
+                              >
+                                <X className="w-3 h-3" />
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingSuggestion}
+                                onClick={() => handleSaveSuggestion(f)}
+                                className="inline-flex items-center gap-1 px-3 py-1 rounded text-[11px] font-semibold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white"
+                              >
+                                {savingSuggestion ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Check className="w-3 h-3" />
+                                )}
+                                保存建议
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="leading-relaxed">
+                              <span className="font-semibold text-blue-800">修改建议：</span>
+                              {f.suggestion}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSuggestionId(f.id);
+                                setEditingSuggestionText(f.suggestion || '');
+                              }}
+                              title="行内编辑修改建议措辞"
+                              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-blue-700 hover:bg-blue-100 border border-blue-200/70 bg-white/80"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              编辑
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1084,6 +1233,33 @@ export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: 
           </div>
         </div>
       </div>
+
+      {/* Re-Audit RuleSet Picker Modal */}
+      <ReAuditModal
+        open={showReAuditModal}
+        fileName={data.task.file_name}
+        ruleSets={ruleSets}
+        initialRuleSetIds={data.task.rule_set_ids || []}
+        submitting={reAuditing}
+        onClose={() => setShowReAuditModal(false)}
+        onConfirm={async (selectedIds) => {
+          setReAuditing(true);
+          try {
+            await api.reAuditTask(taskId, selectedIds);
+            setShowReAuditModal(false);
+            notify('info', '已按所选规则集启动重新审查', '正在实时执行并发审查...');
+            if (onReAuditStarted) {
+              onReAuditStarted(taskId);
+            } else {
+              onBack();
+            }
+          } catch (err) {
+            notify('error', '重新审查失败', err instanceof Error ? err.message : undefined);
+          } finally {
+            setReAuditing(false);
+          }
+        }}
+      />
 
       {/* False Positive Feedback Modal */}
       {fpModalFinding && (

@@ -157,12 +157,21 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  redetectDesensitization: (taskId: string) =>
+    request<DesensitizationPreview>(`/api/tasks/${taskId}/desensitization/redetect`, {
+      method: 'POST',
+    }),
   confirmAndAudit: (taskId: string) =>
     request<{ task_id: string; status: string }>(`/api/tasks/${taskId}/confirm-and-audit`, {
       method: 'POST',
     }),
-  reAuditTask: (taskId: string) =>
+  reAuditTask: (taskId: string, ruleSetIds?: string[]) =>
     request<{ task_id: string; status: string }>(`/api/tasks/${taskId}/re-audit`, {
+      method: 'POST',
+      body: JSON.stringify(ruleSetIds ? { rule_set_ids: ruleSetIds } : {}),
+    }),
+  cancelAuditTask: (taskId: string) =>
+    request<{ task_id: string; status: string; cancelled: boolean }>(`/api/tasks/${taskId}/cancel`, {
       method: 'POST',
     }),
   getTaskStatus: (taskId: string) =>
@@ -173,19 +182,23 @@ export const api = {
       progress_message: string;
       error_message: string;
       used_demo_mode: boolean;
+      elapsed_seconds?: number;
+      audit_speed_mode?: string;
+      llm_main_model?: string;
     }>(`/api/tasks/${taskId}/status`),
   getReview: (taskId: string) => request<ReviewWorkspaceData>(`/api/tasks/${taskId}/review`),
   updateFindingReview: (
     taskId: string,
     findingId: string,
     payload: {
-      human_review_status: string;
+      human_review_status?: string;
       human_override_status?: string;
       human_notes?: string;
       save_as_exception?: boolean;
+      suggestion?: string;
     }
   ) =>
-    request<{ ok: boolean; saved_exception: boolean; removed_exception?: boolean }>(
+    request<{ ok: boolean; saved_exception: boolean; removed_exception?: boolean; suggestion?: string }>(
       `/api/tasks/${taskId}/findings/${findingId}`,
       {
         method: 'PATCH',
@@ -599,6 +612,7 @@ export const api = {
     llm_api_key?: string;
     llm_base_url?: string;
     llm_main_model?: string;
+    llm_verifier_model?: string;
   }) =>
     request<{
       ok: boolean;
@@ -606,6 +620,21 @@ export const api = {
       latency_ms: number;
       reply_preview: string;
       error: string;
+      main_result?: {
+        ok: boolean;
+        model: string;
+        latency_ms: number;
+        reply_preview: string;
+        error: string;
+      };
+      verifier_result?: {
+        ok: boolean;
+        model: string;
+        latency_ms: number;
+        reply_preview: string;
+        error: string;
+        reused_from_main?: boolean;
+      };
     }>('/api/governance/settings/test-connection', {
       method: 'POST',
       body: JSON.stringify(payload),

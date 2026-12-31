@@ -155,9 +155,12 @@ def compute_confidence(
         s_consistency, cons_label = 0.65, "二次复核附条件保留"
     elif verifier_verdict == "OVERTURNED":
         s_consistency, cons_label = 0.30, "二次复核存在分歧"
-    else:
+    elif status == "COMPLIANT":
         # Routine COMPLIANT item where Verifier was skipped to save latency/cost
         s_consistency, cons_label = 0.86, "常规合规项已通过规则核验"
+    else:
+        # Fast-path or medium/low non-blocking finding where heavyweight Verifier was skipped for speed
+        s_consistency, cons_label = 0.80, "单轮并发极速核查"
 
     s_rubric, rubric_label = _RUBRIC_MAP.get(
         llm_rubric, (0.80, "标准语义推理")

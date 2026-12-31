@@ -353,6 +353,9 @@ export interface SystemSettingsData {
   llm_main_model: string;
   llm_verifier_model: string;
   llm_fast_model: string;
+  llm_max_concurrency?: number;
+  llm_timeout_seconds?: number;
+  audit_speed_mode?: 'FAST' | 'BALANCED' | 'THOROUGH';
   file_retention_days: number;
   auto_purge_enabled: boolean;
   last_purge_at: string | null;

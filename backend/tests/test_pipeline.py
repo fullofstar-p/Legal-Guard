@@ -1405,36 +1405,38 @@ def test_smart_org_detection_natural_placeholders_and_header_desensitization():
     assert restore_text(masked[3], mapping) == texts[3]
     assert "北京星辰物业服务有限公司" in restore_text(masked[0], mapping)
 
-    # 1b. Brand segmentation ("祥龙"), exact 某公司/某集团/某园区 reuse, and zero over-masking of subsidiaries & depts
-    xl_blocks = [
-        ("header", "北京祥龙资产经营有限责任公司   财务管理制度"),
-        ("paragraph", "一、本制度适用于祥龙集团及其所属全资子公司、控股子公司、参股子公司和二级子公司。"),
+    # 1b. Configured BRAND core word ("星辰" via Sensitive Dictionary), exact 某公司/某集团/某园区 reuse,
+    # and zero over-masking of corporate subsidiaries & internal departments (zero hardcoded brands in code!)
+    brand_blocks = [
+        ("header", "北京星辰资产经营有限责任公司   财务管理制度"),
+        ("paragraph", "一、本制度适用于星辰集团及其所属全资子公司、控股子公司、参股子公司和二级子公司。"),
         ("paragraph", "二、财务部、法务部、审计部、人力资源部、招标采购部应当严格履行审批职责。"),
-        ("paragraph", "三、北京祥龙资产经营有限责任公司（以下简称“祥龙资产”）委托北京星辰物业管理有限公司负责祥龙物流园区的日常运维。"),
-        ("paragraph", "四、祥龙资产经营有限责任公司应定期向北京祥龙集团财务部汇报祥龙物流园区及祥龙博瑞的经营数据。"),
-        ("paragraph", "五、祥龙所属企业及祥龙财务部不得擅自对外披露祥龙OA系统数据。"),
+        ("paragraph", "三、北京星辰资产经营有限责任公司（以下简称“星辰资产”）委托北京云帆物业管理有限公司负责星辰物流园区的日常运维。"),
+        ("paragraph", "四、星辰资产经营有限责任公司应定期向北京星辰集团财务部汇报星辰物流园区及星辰物流的经营数据。"),
+        ("paragraph", "五、星辰所属企业及星辰财务部不得擅自对外披露星辰OA系统数据。"),
     ]
     xl_masked, xl_ents, _ = detect_and_mask_blocks(
-        [t for _, t in xl_blocks],
-        block_types=[bt for bt, _ in xl_blocks],
+        [t for _, t in brand_blocks],
+        custom_terms=[("星辰", "BRAND")],
+        block_types=[bt for bt, _ in brand_blocks],
     )
     xl_joined = "\n".join(xl_masked)
     xl_map = {e.original: e.placeholder for e in xl_ents}
 
-    # Zero leakage of "祥龙" anywhere (header + body)
-    assert "祥龙" not in xl_joined
+    # Zero leakage of configured BRAND word anywhere (header + body)
+    assert "星辰" not in xl_joined
     # Exact suffix-aligned labels & reuse across variants/aliases (no unnecessary A/B on single group/park!)
-    assert xl_map["祥龙集团"] == "某集团"
-    assert xl_map["北京祥龙集团"] == "某集团"
-    assert xl_map["祥龙物流园区"] == "某园区"
-    assert xl_map["北京祥龙资产经营有限责任公司"] == xl_map["祥龙资产经营有限责任公司"]
-    assert xl_map["北京祥龙资产经营有限责任公司"] == xl_map["祥龙资产"]
-    assert xl_map["北京祥龙资产经营有限责任公司"].startswith("某公司")
+    assert xl_map["星辰集团"] == "某集团"
+    assert xl_map["北京星辰集团"] == "某集团"
+    assert xl_map["星辰物流园区"] == "某园区"
+    assert xl_map["北京星辰资产经营有限责任公司"] == xl_map["星辰资产经营有限责任公司"]
+    assert xl_map["北京星辰资产经营有限责任公司"] == xl_map["星辰资产"]
+    assert xl_map["北京星辰资产经营有限责任公司"].startswith("某公司")
     # Corporate subsidiaries & internal departments MUST stay unmasked!
     for keep in ("全资子公司", "控股子公司", "参股子公司", "二级子公司", "财务部", "法务部", "审计部", "人力资源部", "招标采购部"):
         assert keep in xl_joined
     # Header uses same placeholder as body & keeps generic policy title intact
-    assert xl_masked[0].startswith(xl_map["北京祥龙资产经营有限责任公司"])
+    assert xl_masked[0].startswith(xl_map["北京星辰资产经营有限责任公司"])
     assert "财务管理制度" in xl_masked[0]
 
     # 1c. Non-noun / verb / conjunction phrases before 园区 / 集团 / 公司 MUST NEVER be masked!
@@ -1551,3 +1553,175 @@ def test_clean_internal_block_tags_replaces_with_sections_or_strips():
     assert "「一、预算指标」" in s4
     assert "「三、固定资产投资」" in s4
     assert "并与固定资产清单对应" in s4
+
+
+def test_template_contract_has_no_false_positive_desensitization():
+    texts = [
+        "项目名称：",
+        "建设工程施工合同",
+        "发包人（全称）：[甲方]",
+        "承包人（全称）：",
+        "发包人：",
+        "1.1.2.6",
+        "发包人名称见合同条款专用部分",
+        "合同协议书（或称合同）",
+        "工程现场（或称工地）",
+        "质量保证金（或称保留金）",
+        "进度计划（或称合同进度计划）",
+        "基准单价（简称“造价信息价格”）",
+        "造价信息价格按北京市工程造价信息执行。",
+        "职 称：开工前确定",
+        "承包人：   （盖单位章）",
+        "发包人：   （盖章）",
+        "法定代表人或其委托代理人：（签字）",
+        "地址：",
+        "法定代表人或其",
+        "注册地址：",
+        "发包人为建设本工程已办理前期审批手续。",
+        "承包人：",
+        "为加强建设工程廉政建设，规范双方履约行为。",
+        "乙方：",
+        "为加强生产经营安全管理，双方签订本协议。",
+        "1.1.2.2 发包人：指合同协议书中约定，具有工程发包主体资格的当事人。",
+        "1.1.2.3 承包人：指与发包人直接订立工程承包合同的当事人。",
+        "1.1.2.9 供应商：指根据合同条款第15.8.1项的约定提供材料的单位。",
+        "本工程涉及施工工艺、联合体履约与公共交通保障，国家有关规定及国家机关依据京人社监发〔2021〕36号执行。",
+        "本条款适用于法人所属公司及[甲方]物流配送分公司。",
+        "法 定 代 表 人：",
+        "法定注册地址：",
+        "姓    名：          开工前确定",
+        "法定代表人（或委托代理人）：    法定代表人（或委托代理人）：",
+        "法人代表/负责人：",
+        "1.1.2.8  发包人代表：指由发包人指定的派驻施工场地（现场）的全权代表。",
+        "| 合作主体 | 联系人 | 备注 |",
+    ]
+    masked, entities, _ = detect_and_mask_blocks(
+        texts,
+        amount_strategy="RANGE",
+        block_types=["paragraph"] * len(texts),
+    )
+    assert entities == [], f"Unexpected false positives: {[(e.original, e.entity_type, e.source) for e in entities]}"
+    assert masked == texts
+
+    # Positive spaced-label, qualifier, 2-char spaced name, and table-cell person/address detection
+    pos_texts = [
+        "法 定 代 表 人：   杨林飞",
+        "姓    名：  李  四",
+        "法定代表人（或委托代理人）：王嘉禾",
+        "法人代表/负责人：欧阳修",
+        "| 项目经理 | 陈思远 | 联系电话 | 13800138999 |",
+        "法 定 注 册 地 址：北京市朝阳区建国路88号院3号楼",
+    ]
+    pos_masked, pos_entities, _ = detect_and_mask_blocks(
+        pos_texts,
+        amount_strategy="RANGE",
+        block_types=["paragraph", "paragraph", "paragraph", "paragraph", "table", "paragraph"],
+    )
+    pos_map = {e.original: (e.placeholder, e.entity_type) for e in pos_entities}
+    assert pos_map.get("杨林飞") == ("杨某", "PERSON")
+    assert pos_map.get("李  四") == ("李某", "PERSON")
+    assert pos_map.get("王嘉禾") == ("王某", "PERSON")
+    assert pos_map.get("欧阳修") == ("欧阳某", "PERSON")
+    assert pos_map.get("陈思远") == ("陈某", "PERSON")
+    assert "13800138999" in pos_map
+    assert pos_map.get("北京市朝阳区建国路88号院3号楼") == ("某地址", "ADDRESS")
+    assert "杨林飞" not in "\n".join(pos_masked)
+    assert "杨某" in pos_masked[0]
+
+
+def test_p0_p1_inline_suggestion_accepted_exports_reaudit_cancel_xlsx_norm_and_dual_conn():
+    from app.services.xlsx_xml import normalize_multi_value_cell
+
+    # 1. Excel multi-line / multi-space cell normalization
+    assert normalize_multi_value_cell("经营管理部\n资产管理部\n运输管理部") == "经营管理部、资产管理部、运输管理部"
+    assert normalize_multi_value_cell("资产管理部         \n经营管理部        \n运输管理部") == "资产管理部、经营管理部、运输管理部"
+    assert normalize_multi_value_cell("资产管理部               运输管理部") == "资产管理部、运输管理部"
+    assert normalize_multi_value_cell("安全环保部\n\n安全环保部\n财务部") == "安全环保部、财务部"
+
+    with TestClient(app) as client:
+        h_admin = _auth_headers(client, "admin", "Admin@123")
+        h_legal = _auth_headers(client, "legal", "Legal@123")
+
+        # 2. Dual-model LLM connection test returns both main_result and verifier_result
+        ping = client.post(
+            "/api/governance/settings/test-connection",
+            headers=h_admin,
+            json={"llm_main_model": "deepseek-flash", "llm_verifier_model": "deepseek-v4-pro"},
+        )
+        assert ping.status_code == 200
+        pdata = ping.json()
+        assert "main_result" in pdata and "verifier_result" in pdata
+        assert pdata["main_result"]["model"] == "deepseek-flash"
+        assert pdata["verifier_result"]["model"] == "deepseek-v4-pro"
+
+        # 3. Upload & audit contract -> edit suggestion inline -> accept 1 item -> verify ALL exports respect scope=accepted
+        tid = _upload_test_fixture(client, h_legal, "purchase_contract", "RANGE")
+        assert client.post(f"/api/tasks/{tid}/confirm-and-audit", headers=h_legal).status_code == 200
+
+        st = client.get(f"/api/tasks/{tid}/status", headers=h_legal).json()
+        assert "elapsed_seconds" in st and "audit_speed_mode" in st
+
+        rev = client.get(f"/api/tasks/{tid}/review", headers=h_legal).json()
+        risk_f = next(f for f in rev["findings"] if f["effective_status"] == "NON_COMPLIANT")
+
+        # Before accepting any item, scope=accepted returns HTTP 400
+        assert client.get(f"/api/tasks/{tid}/export/report-docx?scope=accepted", headers=h_legal).status_code == 400
+        assert client.get(f"/api/tasks/{tid}/export/findings-csv?scope=accepted", headers=h_legal).status_code == 400
+        assert client.get(f"/api/tasks/{tid}/export/report-html?scope=accepted", headers=h_legal).status_code == 400
+
+        # Inline edit suggestion without changing status, then accept
+        custom_sugg = "法务终稿修改建议：甲方违约金总额封顶为合同总金额的15%，且不承担任何间接损失。"
+        ed = client.patch(
+            f"/api/tasks/{tid}/findings/{risk_f['id']}",
+            headers=h_legal,
+            json={"suggestion": custom_sugg},
+        )
+        assert ed.status_code == 200
+        assert ed.json()["suggestion"] == custom_sugg
+
+        acc = client.patch(
+            f"/api/tasks/{tid}/findings/{risk_f['id']}",
+            headers=h_legal,
+            json={"human_review_status": "ACCEPTED"},
+        )
+        assert acc.status_code == 200
+
+        # Verify custom suggestion propagates into accepted-only HTML, CSV, summary DOCX, and annotated DOCX
+        html_acc = client.get(f"/api/tasks/{tid}/export/report-html?scope=accepted", headers=h_legal)
+        assert html_acc.status_code == 200
+        assert custom_sugg in html_acc.text
+        assert "仅已采纳" in html_acc.text
+
+        csv_acc = client.get(f"/api/tasks/{tid}/export/findings-csv?scope=accepted", headers=h_legal)
+        assert csv_acc.status_code == 200
+        csv_lines = [ln for ln in csv_acc.content.decode("utf-8-sig").splitlines() if ln.strip()]
+        assert len(csv_lines) == 2  # Header + 1 accepted finding
+        assert custom_sugg in csv_lines[1]
+
+        rep_acc = client.get(f"/api/tasks/{tid}/export/report-docx?scope=accepted", headers=h_legal)
+        assert rep_acc.status_code == 200
+        tmp_rep = _TEST_DIR / "_test_accepted_report.docx"
+        tmp_rep.write_bytes(rep_acc.content)
+        with zipfile.ZipFile(tmp_rep, "r") as zf:
+            assert custom_sugg in zf.read("word/document.xml").decode("utf-8")
+
+        ann_acc = client.get(f"/api/tasks/{tid}/export/annotated-docx?scope=accepted", headers=h_legal)
+        assert ann_acc.status_code == 200
+        tmp_ann = _TEST_DIR / "_test_accepted_ann.docx"
+        tmp_ann.write_bytes(ann_acc.content)
+        with zipfile.ZipFile(tmp_ann, "r") as zf:
+            assert custom_sugg in zf.read("word/comments.xml").decode("utf-8")
+
+        # 4. Re-audit with swapped rule_set_ids updates task's rule_sets cleanly
+        all_sets = client.get("/api/kb/rule-sets", headers=h_legal).json()
+        if len(all_sets) >= 2:
+            target_rs = [all_sets[1]["id"]]
+            ra = client.post(f"/api/tasks/{tid}/re-audit", headers=h_legal, json={"rule_set_ids": target_rs})
+            assert ra.status_code == 200
+            rev2 = client.get(f"/api/tasks/{tid}/review", headers=h_legal).json()
+            assert rev2["task"]["rule_set_ids"] == target_rs
+
+        # 5. Cancel endpoint is safe on non-auditing task
+        c_res = client.post(f"/api/tasks/{tid}/cancel", headers=h_legal)
+        assert c_res.status_code == 200
+        assert c_res.json()["cancelled"] is False

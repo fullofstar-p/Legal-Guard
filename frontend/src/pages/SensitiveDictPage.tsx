@@ -9,6 +9,13 @@ interface SensitiveDictPageProps {
   currentUser: UserInfo;
 }
 
+const ENTITY_TYPE_LABEL: Record<string, string> = {
+  BRAND: '品牌核心词',
+  ORG: '公司主体',
+  PERSON: '自然人',
+  CUSTOM: '自定义敏感词',
+};
+
 export function SensitiveDictPage({ currentUser }: SensitiveDictPageProps) {
   const { notify, confirm } = useFeedback();
   const canWrite =
@@ -123,7 +130,7 @@ export function SensitiveDictPage({ currentUser }: SensitiveDictPageProps) {
       <div>
         <h1 className="text-xl font-bold text-slate-900">脱敏敏感词库与白名单</h1>
         <p className="text-sm text-slate-500 mt-0.5">
-          集中维护企业核心主体名称、商业机密代号（强制本地脱敏替换）以及法规术语白名单（永不误脱敏）。
+          集中维护企业<strong>品牌核心词</strong>（智能分词扩展集团/子公司/园区且不误伤财务部等部门）、商业机密代号以及法规术语白名单（永不误脱敏）。
         </p>
       </div>
 
@@ -194,6 +201,7 @@ export function SensitiveDictPage({ currentUser }: SensitiveDictPageProps) {
                 onChange={(e) => setNewTermType(e.target.value)}
                 className="rounded-lg border border-slate-300 px-2.5 py-2"
               >
+                <option value="BRAND">品牌核心词（智能分词扩展）</option>
                 <option value="ORG">公司主体</option>
                 <option value="PERSON">自然人</option>
                 <option value="CUSTOM">项目代号/敏感词</option>
@@ -230,6 +238,8 @@ export function SensitiveDictPage({ currentUser }: SensitiveDictPageProps) {
                         ? 'bg-rose-50 text-rose-900 border-rose-400 ring-1 ring-rose-200'
                         : t.is_whitelist
                         ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : t.entity_type === 'BRAND'
+                        ? 'bg-purple-50 text-purple-900 border-purple-200'
                         : 'bg-indigo-50 text-indigo-800 border-indigo-200'
                     }`}
                   >
@@ -248,8 +258,8 @@ export function SensitiveDictPage({ currentUser }: SensitiveDictPageProps) {
                       />
                     )}
                     <span className="font-medium">{t.term}</span>
-                    <span className="text-[10px] opacity-70">
-                      {t.is_whitelist ? '白名单' : t.entity_type}
+                    <span className="text-[10px] opacity-75">
+                      {t.is_whitelist ? '白名单' : ENTITY_TYPE_LABEL[t.entity_type] || t.entity_type}
                     </span>
                     {canWrite && (
                       <button

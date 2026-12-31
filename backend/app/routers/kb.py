@@ -47,7 +47,11 @@ from app.services.embedding_client import embed_single, embed_texts, load_embedd
 from app.services.parser import parse_document
 from app.services.retriever import extract_key_terms, hybrid_rank
 from app.services.rule_extractor import extract_rules_from_kb_document
-from app.services.xlsx_xml import normalize_severity, parse_xlsx_workbook
+from app.services.xlsx_xml import (
+    normalize_multi_value_cell,
+    normalize_severity,
+    parse_xlsx_workbook,
+)
 
 router = APIRouter(prefix="/api/kb", tags=["Knowledge Base & Rules"])
 
@@ -1056,7 +1060,7 @@ def commit_xlsx_compliance_library(
             sev = normalize_severity(_cell(row, "default_severity"))
             legal_src = _cell(row, "legal_source")
             src_type = _cell(row, "source_type")
-            owner_dept = _cell(row, "owner_department")
+            owner_dept = normalize_multi_value_cell(_cell(row, "owner_department"))
 
             combined_for_kw = f"{domain} {category} {raw_title} {obligation} {risk}"
             # Classify check_type heuristically

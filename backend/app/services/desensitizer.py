@@ -20,6 +20,7 @@ class DetectedEntity:
 
 CATEGORY_LABELS = {
     "ORG": "公司与机构",
+    "BRAND": "品牌核心词",
     "PERSON": "自然人姓名",
     "ACCOUNT": "银行与账号",
     "ID_CARD": "证件与税号",
@@ -30,9 +31,9 @@ CATEGORY_LABELS = {
     "CUSTOM": "自定义敏感词",
 }
 
-# Built-in enterprise brand keywords that trigger compound segmentation-aware masking
-# (Can always be overridden via whitelist; any short ORG/CUSTOM term in CustomSensitiveTerm also gets this behavior)
-DEFAULT_BRAND_KEYWORDS: Tuple[str, ...] = ("祥龙",)
+# Enterprise brand core words are managed visually in the Sensitive Dictionary (`entity_type="BRAND"`)
+# rather than hardcoded in source code, keeping the repository reusable across any organization.
+DEFAULT_BRAND_KEYWORDS: Tuple[str, ...] = ()
 
 # Register built-in brand keywords into jieba so they are never torn apart during segmentation
 for _bk in DEFAULT_BRAND_KEYWORDS:
@@ -231,6 +232,29 @@ _COMPOUND_SURNAMES: Set[str] = {
     "鲜于", "司空", "司寇", "南宫", "百里", "东郭", "南门", "呼延", "西门", "拓跋",
 }
 
+_CHINESE_SURNAME_CHARS: Set[str] = set(
+    "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章"
+    "云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳酆鲍史唐费廉岑薛雷贺倪汤滕殷罗毕郝邬安常"
+    "乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵湛汪祁毛禹狄米贝明臧计伏成戴谈宋茅庞"
+    "熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜郭梅盛林刁钟徐邱骆高夏蔡田樊胡凌霍"
+    "虞万支柯昝管卢莫经房裘缪干解应宗丁宣贲邓郁单杭洪包诸左石崔吉钮龚程嵇邢滑裴陆荣翁"
+    "荀羊於惠甄曲家封芮羿储靳汲邴糜松井段富巫乌焦巴弓牧隗山谷车侯宓蓬全郗班仰秋仲伊宫"
+    "宁仇栾暴甘钭厉戎祖武符刘景詹束龙叶幸司韶郜黎蓟薄印宿白怀蒲邰从鄂索咸籍赖卓蔺屠蒙"
+    "池乔阴胥能苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍卻璩桑桂濮牛寿通边扈燕冀郏浦尚农温"
+    "别庄晏柴瞿阎充慕连茹习宦艾鱼容向古易慎戈廖庾终暨居衡步都耿满弘匡国文寇广禄阙东欧"
+    "殳沃利蔚越夔隆师巩厍聂晁勾敖融冷訾辛阚那简饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游"
+    "竺权逯盖益桓公晋楚闫法汝鄢涂钦归海岳帅缑亢况商牟佘佴墨哈谯笪年爱阳佟肖粟芦官买仝"
+)
+
+
+def _spaced_label_alt(words: Tuple[str, ...]) -> str:
+    """Build regex alternation allowing 0-4 horizontal spaces between label characters (never newlines)."""
+    alts = [
+        r"[ \t\u3000]{0,4}".join(re.escape(ch) for ch in w)
+        for w in sorted(set(words), key=len, reverse=True)
+    ]
+    return "(?:" + "|".join(alts) + ")"
+
 # Geographic prefixes that can appear before a brand/company name (used for brand expansion & canonical dedup)
 _GEO_PREFIXES: Tuple[str, ...] = (
     "中国", "北京市", "北京", "上海市", "上海", "天津市", "天津", "重庆市", "重庆",
@@ -246,9 +270,9 @@ _GEO_PREFIXES: Tuple[str, ...] = (
     "朝阳区", "海淀区", "丰台区", "大兴区", "通州区", "顺义区", "昌平区", "东城区", "西城区",
 )
 
-# Business words commonly forming brand subsidiary short names (e.g. 祥龙博瑞 / 祥龙物流 / 祥龙资产 / 祥龙物业)
+# Business words commonly forming brand subsidiary short names (e.g. 星辰物业 / 星辰物流 / 星辰资产)
 _BRAND_SUB_SUFFIXES: Tuple[str, ...] = (
-    "博瑞", "物业", "物流", "资产", "置业", "商贸", "科技", "实业", "汽车", "商业", "投资",
+    "物业", "物流", "资产", "置业", "商贸", "科技", "实业", "汽车", "商业", "投资",
     "资本", "地产", "建设", "工程", "信息", "数据", "服务", "贸易", "能源", "医药", "传媒",
     "金融", "供应链", "租赁", "保理", "教育", "旅游", "餐饮", "食品", "农业", "机电", "化工",
     "环保", "公交", "出租", "客运", "货运", "仓储", "市场", "百货", "超市", "汽贸", "驾校",
@@ -267,11 +291,13 @@ _REGEX_RULES: List[Tuple[str, re.Pattern]] = [
 ]
 
 _SPACED_ACCOUNT_PATTERN = re.compile(
-    r"(?:银行账号|开户账号|对公账号|收款账号|付款账号|银行卡号|账户|账号)[：:\s]+(\d{4}(?:[\s\-]\d{3,5}){3,5})(?!\d)"
+    _spaced_label_alt(("银行账号", "开户账号", "对公账号", "收款账号", "付款账号", "银行卡号", "账户", "账号"))
+    + r"[ \t\u3000]*(?:[：:][ \t\u3000]*|[ \t\u3000]+)(\d{4}(?:[ \t\-]\d{3,5}){3,5})(?!\d)"
 )
 
 _LABELED_PHONE_PATTERN = re.compile(
-    r"(?:联系电话|固定电话|办公电话|电话|座机|传真|热线)[：:\s]+((?:0\d{2,3}[-\s]?)?\d{7,8}|400[-\s]?\d{3}[-\s]?\d{4})(?!\d)"
+    _spaced_label_alt(("联系电话", "固定电话", "办公电话", "电话", "座机", "传真", "热线"))
+    + r"[ \t\u3000]*(?:[：:][ \t\u3000]*|[ \t\u3000]+)((?:0\d{2,3}[- \t]?)?\d{7,8}|400[- \t]?\d{3}[- \t]?\d{4})(?!\d)"
 )
 
 # ==================== LAYER 2: SMART ORGANIZATION / PARK / PERSON / ADDRESS ====================
@@ -310,33 +336,58 @@ _EN_ORG_PATTERN = re.compile(
     r"(?:Co\.,?\s*Ltd\.?|Ltd\.?|L\.L\.C\.|LLC|Inc\.?|Corp\.?|Corporation|Limited|Holdings|Group|LLP|GmbH|AG|Pte\.?\s*Ltd\.?|Technologies))\b"
 )
 
+_ORG_LABEL_WORDS: Tuple[str, ...] = (
+    "甲方", "乙方", "丙方", "丁方", "采购方", "采购人", "招标人", "招标方", "招标代理",
+    "投标人", "投标方", "投标单位", "中标人", "中标方", "中标单位", "供应商", "供货方", "供货商",
+    "发包人", "发包方", "承包人", "承包方", "委托方", "委托人", "受托方", "受托人",
+    "出租方", "承租方", "买方", "卖方", "建设单位", "施工单位", "监理单位", "设计单位",
+    "实施单位", "使用单位", "管理单位", "运营单位", "开发单位", "合作单位", "合作方",
+    "承建方", "承建单位", "服务商", "服务方", "项目服务方", "技术服务方", "运维服务方",
+    "外包方", "代理方", "物业服务人", "甲方单位", "乙方单位", "签约主体", "合同主体",
+    "收款单位", "付款单位", "发票抬头", "单位名称", "企业名称", "公司名称", "客户名称", "供应商名称",
+    "户名", "开户银行", "开户行",
+)
+
 _ORG_LABEL_PATTERN = re.compile(
-    r"(?:甲方|乙方|丙方|丁方|采购方|采购人|招标人|招标方|招标代理|投标人|投标方|投标单位|中标人|中标方|中标单位"
-    r"|供应商|供货方|供货商|发包人|发包方|承包人|承包方|委托方|委托人|受托方|受托人|出租方|承租方|买方|卖方"
-    r"|建设单位|施工单位|监理单位|设计单位|实施单位|使用单位|管理单位|运营单位|开发单位|合作单位|合作方"
-    r"|承建方|承建单位|服务商|服务方|项目服务方|技术服务方|运维服务方|外包方|代理方|物业服务人"
-    r"|甲方单位|乙方单位|签约主体|合同主体|收款单位|付款单位|发票抬头|单位名称|企业名称|公司名称|客户名称|供应商名称"
-    r"|户\s*名|开户银行|开户行)"
-    r"(?:[（(][^）)\n]{1,12}[）)])?"
-    r"[：:]\s*"
-    r"([\u4e00-\u9fa5A-Za-z0-9·（）()&\.\-]{2,40}?)"
-    r"(?=[，,。；;、\n\t]|(?:\s{2,})|(?:[（(]\s*(?:以下)?(?:简|统)?称)|$)"
+    _spaced_label_alt(_ORG_LABEL_WORDS)
+    + r"[ \t\u3000]*(?:[（(][^）)\n]{1,12}[）)])?"
+    + r"[ \t\u3000]*[：:][ \t\u3000]*"
+    + r"([\u4e00-\u9fa5A-Za-z0-9·（）()&\.\-]{2,40}?)"
+    + r"(?=[，,。；;、\n\t]|(?:[ \t\u3000]{2,})|(?:[（(][ \t\u3000]*(?:以下)?(?:简|统)?称)|$)"
 )
 
 _ALIAS_PATTERN = re.compile(
-    r"(?:以下)?(?:简|统)?称[为：:\s]*[“\"「『《]?([\u4e00-\u9fa5A-Za-z0-9·]{2,14})[”\"」』》]?"
+    r"(?:以下简称|以下统称|以下称|简称|统称)[为：:\s]{0,2}[“\"「『]([\u4e00-\u9fa5A-Za-z0-9·]{2,14})[”\"」』]"
+)
+
+_PERSON_LABEL_WORDS: Tuple[str, ...] = (
+    "法定代表人", "法人代表", "授权代表人", "授权代表", "授权委托人", "委托代理人",
+    "发包人代表", "承包人代表", "监理人代表", "甲方代表", "乙方代表", "丙方代表", "签字代表",
+    "项目经理", "项目负责人", "项目总监", "技术负责人", "现场负责人", "安全负责人",
+    "商务联系人", "财务联系人", "联系人", "经办人", "签字人", "签署人", "收货人", "验收人",
+    "总监理工程师", "专业监理工程师", "注册建造师", "建造师",
+    "审批人", "拟稿人", "核稿人", "签发人", "负责人", "姓名",
 )
 
 _PERSON_LABEL_PATTERN = re.compile(
-    r"(?:法定代表人|法人代表|授权代表|委托代理人|甲方代表|乙方代表|项目经理|项目负责人|技术负责人"
-    r"|商务联系人|财务联系人|联系人|经办人|签字人|签署人|收货人|验收人|总监理工程师|审批人|拟稿人|核稿人|签发人|负责人)"
-    r"[：:\s]+([\u4e00-\u9fa5]{2,4})(?=[\s，,。；;（(\n]|$)"
+    _spaced_label_alt(_PERSON_LABEL_WORDS)
+    + r"(?:[ \t\u3000]*(?:[（(][^）)\n]{1,16}[）)]|/[ \t\u3000]*[\u4e00-\u9fa5]{2,8}))?"
+    + r"[ \t\u3000]*([：:]|\|)[ \t\u3000]*"
+    + r"([\u4e00-\u9fa5]{2,4}|[\u4e00-\u9fa5][ \t\u3000]{1,2}[\u4e00-\u9fa5])"
+    + r"(?=[ \t\u3000，,。；;、/|（(\n]|$)"
+)
+
+_ADDRESS_LABEL_WORDS: Tuple[str, ...] = (
+    "法定注册地址", "注册地址", "法定地址", "联系地址", "办公地址", "通讯地址", "通信地址",
+    "单位地址", "营业地址", "住所地", "住所", "交付地址", "交货地址", "施工地点",
+    "工程地点", "项目地点", "项目地址", "服务地点", "收货地址", "地址",
 )
 
 _ADDRESS_LABEL_PATTERN = re.compile(
-    r"(?:注册地址|联系地址|办公地址|通讯地址|住所地|住\s*所|交付地址|交货地址|施工地点|项目地点|项目地址|服务地点|收货地址|地\s*址)"
-    r"[：:\s]+([\u4e00-\u9fa5A-Za-z0-9\-—#号楼室层栋座单元区县市省街道镇村路巷院]{6,55}?)"
-    r"(?=[。；;\n\t]|(?:\s{2,})|(?:(?:联系)?电话|邮编|传真|联系人|邮箱|法定代表人)[：:]|$)"
+    _spaced_label_alt(_ADDRESS_LABEL_WORDS)
+    + r"[ \t\u3000]*(?:[：:][ \t\u3000]*|[ \t\u3000]+)"
+    + r"([\u4e00-\u9fa5A-Za-z0-9\-—#号楼室层栋座单元区县市省街道镇村路巷院]{6,55}?)"
+    + r"(?=[。；;\n\t]|(?:[ \t\u3000]{2,})|(?:(?:联系)?电话|邮编|传真|联系人|邮箱|法定代表人)[：:]|$)"
 )
 
 _AMOUNT_PATTERN = re.compile(
@@ -416,9 +467,12 @@ def _is_generic_org(name: str, wl: Set[str], brand_keywords: Set[str]) -> bool:
         return True
     if _is_internal_department(name, brand_keywords):
         return True
-    # Protected brand compounds (e.g. 祥龙子公司 / 祥龙集团 / 祥龙园区) are NEVER generic
+    # Protected brand compounds (e.g. 星辰子公司 / 星辰集团 / 星辰园区) are NEVER generic
     if any(bk in name for bk in brand_keywords):
         return False
+    # Reject government document number prefixes (e.g. 京人社监发, 国办函, 发改办)
+    if re.fullmatch(r"[\u4e00-\u9fa5]{2,8}(?:发|函|字|令|办|通)", name):
+        return True
     if _GENERIC_SUBSIDIARY_RE.match(name):
         return True
     for lead in _GENERIC_LEADING_WORDS:
@@ -435,7 +489,7 @@ def _is_generic_org(name: str, wl: Set[str], brand_keywords: Set[str]) -> bool:
 
 
 # Words tagged as v/vn/a by jieba that ARE legitimate INSIDE formal multi-word company names
-# (e.g. 北京祥龙资产经营有限责任公司), though NOT sufficient by themselves as a standalone proper name!
+# (e.g. 北京星辰资产经营有限责任公司), though NOT sufficient by themselves as a standalone proper name!
 _ORG_ALLOWED_MODIFIER_WORDS: Set[str] = {
     "经营", "管理", "服务", "建设", "开发", "投资", "咨询", "制造", "建筑", "装饰", "安装",
     "设计", "规划", "工程", "发展", "控股", "置业", "实业", "贸易", "商贸", "物流", "供应链",
@@ -481,6 +535,8 @@ _GENERIC_DESCRIPTOR_TOKENS: Set[str] = {
     "同时", "并", "与", "和", "及", "由", "向", "在", "于", "对", "为", "是", "系", "成", "成为",
     "作为", "代表", "属于", "设立", "成立", "组建", "注册", "收购", "合并", "分立", "解散",
     "清算", "破产", "改制", "重组", "挂牌", "有限", "股份", "责任", "总部", "本部",
+    "法人", "配送", "维修", "监理", "承包", "发包", "分包", "劳务", "后勤", "车队",
+    "仓库", "库房", "基层", "项目部", "安装", "物资", "材料", "设备",
 }
 
 _TIER1_FORMAL_SUFFIX_RE = re.compile(
@@ -511,6 +567,15 @@ _GENERIC_ACTION_COMPOUND_RE = re.compile(
 )
 
 _GEO_PREFIX_SET: Set[str] = set(_GEO_PREFIXES)
+
+
+def _is_generic_descriptor_word(w: str) -> bool:
+    """Return True if `w` is a generic industry/descriptor word or a pure 2+2 compound of them (e.g. 物流配送, 工程施工)."""
+    if w in _GENERIC_DESCRIPTOR_TOKENS:
+        return True
+    if len(w) == 4 and w[:2] in _GENERIC_DESCRIPTOR_TOKENS and w[2:] in _GENERIC_DESCRIPTOR_TOKENS:
+        return True
+    return False
 
 
 def _has_real_proper_stem(cleaned: str, brand_keywords: Set[str]) -> bool:
@@ -545,12 +610,12 @@ def _has_real_proper_stem(cleaned: str, brand_keywords: Set[str]) -> bool:
 
     if is_formal:
         # Formal legal suffixes (e.g. XX有限公司) just need at least one non-generic token in stem
-        return any(w not in _GENERIC_DESCRIPTOR_TOKENS for w, _ in stem_pairs)
+        return any(not _is_generic_descriptor_word(w) for w, _ in stem_pairs)
 
     # For Tier-2 ambiguous suffixes (集团 / 园区 / 公司 / 大厦 / ...), require a genuine specific
     # proper stem: at least 2 chars of non-generic nominal/proper tokens (ns/nt/nr/nz/n/eng),
     # rejecting ALL verbs, verbal nouns (vn like 监督管理/开发建设/资产管理), adjectives, and generic modifiers!
-    if first_w in _GENERIC_DESCRIPTOR_TOKENS and first_w not in _GEO_PREFIX_SET:
+    if _is_generic_descriptor_word(first_w) and first_w not in _GEO_PREFIX_SET:
         return False
     if _GENERIC_ACTION_COMPOUND_RE.match(first_w):
         return False
@@ -559,7 +624,7 @@ def _has_real_proper_stem(cleaned: str, brand_keywords: Set[str]) -> bool:
 
     specific_chars = 0
     for w, f in stem_pairs:
-        if w in _GENERIC_DESCRIPTOR_TOKENS or _GENERIC_ACTION_COMPOUND_RE.match(w):
+        if _is_generic_descriptor_word(w) or _GENERIC_ACTION_COMPOUND_RE.match(w):
             continue
         if f in ("c", "d", "p", "r", "u", "y", "e", "o", "t", "f", "v", "vd", "vg", "vn", "a", "ad", "an", "b", "s"):
             if w not in _GEO_PREFIX_SET:
@@ -659,11 +724,82 @@ def _trim_org_left_boundary(candidate: str, wl: Set[str], brand_keywords: Set[st
     return cleaned
 
 
+_STAMP_BLANK_PROMPTS: Set[str] = {
+    "盖单位章", "盖章", "公章", "签字", "签章", "签名", "签字盖章",
+    "开工前确定", "待定", "另行约定", "另定", "空白", "无", "略", "同上",
+}
+
+_CONTRACT_ROLE_NOUNS: Set[str] = {
+    "发包人", "承包人", "分包人", "专业分包人", "独立承包人", "监理人", "联合体",
+    "当事人", "合同当事人", "甲方", "乙方", "丙方", "供应商", "专项供应商",
+    "招标人", "投标人", "中标人", "委托人", "受托人", "出租人", "承租人", "买方", "卖方",
+}
+
+_LABELED_ORG_FORMAL_SUFFIX_RE = re.compile(
+    r"(?:公司|集团|控股|银行|支行|分行|事务所|研究院|设计院|中心|物业|局|厂|院|所|酒店|园区|大厦)$"
+)
+
+_LABELED_ORG_CLAUSE_START_RE = re.compile(
+    r"^(?:指|是指|系指|即指|详见|参见|见|按|按照|根据|依据|为|由|与|对|在|如|若|应|须|不得|包括)"
+)
+
+_LABELED_ORG_DIGIT_START_RE = re.compile(r"^[\d０-９][\d０-９.．、\s]*")
+
+_ADDRESS_GEO_MARKER_RE = re.compile(r"[省市区县镇乡村街路道巷号栋幢楼层室院园厦]")
+_ADDRESS_ROLE_FORBIDDEN: Tuple[str, ...] = ("发包人", "承包人", "法定代表人", "委托代理人")
+
+_PERSON_STOP_WORDS: Set[str] = {
+    "待定", "另行", "另定", "签字", "签章", "签名", "盖章", "公章", "手印",
+    "职务", "职称", "电话", "地址", "姓名", "性别", "年龄", "民族", "学历",
+    "本人", "委托", "授权", "代理", "或其", "开工", "开工前", "甲方", "乙方",
+    "丙方", "发包", "承包", "监理", "单位", "公司", "部门", "同上", "空白", "详见",
+    "备注", "说明", "职责", "岗位", "专业", "序号", "联系方式",
+}
+
+
+def _clean_labeled_person(raw_val: str, sep: str, wl: Set[str]) -> str:
+    val = raw_val.strip()
+    norm = re.sub(r"[ \t\u3000]+", "", val)
+    if len(norm) < 2 or len(norm) > 4:
+        return ""
+    if val in wl or norm in wl or norm in _PERSON_STOP_WORDS:
+        return ""
+    if norm.endswith("或") or "或其" in norm:
+        return ""
+    if re.match(r"^(?:指|是|系|即|由|见|按|为|待|无|略|同|第|各|双|本|该)", norm):
+        return ""
+    if any(
+        sw in norm
+        for sw in (
+            "待定", "签字", "签章", "盖章", "公章", "开工", "另行",
+            "详见", "确定", "指定", "委托", "代理", "电话", "地址",
+            "部门", "公司", "单位",
+        )
+    ):
+        return ""
+    # For table-pipe cells (`| 联系人 | 张明远 |`) or 2-char spaced names (`李  四`),
+    # require a genuine Chinese surname to prevent table header / non-name matches.
+    if sep == "|" or norm != val:
+        if norm[:2] not in _COMPOUND_SURNAMES and norm[0] not in _CHINESE_SURNAME_CHARS:
+            return ""
+    return val
+
+
 def _clean_labeled_org(raw_val: str, wl: Set[str], brand_keywords: Set[str]) -> str:
     s = _balance_outer_parens(raw_val.strip())
     s = re.sub(r"[（(]\s*(?:以下)?(?:简|统)?称.*$", "", s).strip()
     s = _balance_outer_parens(s)
     if not s or len(s) < 2 or len(s) > 40:
+        return ""
+    if _LABELED_ORG_CLAUSE_START_RE.match(s):
+        return ""
+    if re.fullmatch(r"[\[［【].*[\]］】]", s) or "[" in s or "［" in s:
+        return ""
+    if s in _STAMP_BLANK_PROMPTS or ("盖" in s and "章" in s):
+        return ""
+    if _LABELED_ORG_DIGIT_START_RE.match(s):
+        return ""
+    if s in _CONTRACT_ROLE_NOUNS:
         return ""
     if _is_generic_org(s, wl, brand_keywords):
         return ""
@@ -675,6 +811,14 @@ def _clean_labeled_org(raw_val: str, wl: Set[str], brand_keywords: Set[str]) -> 
         r"(?:公司|集团|控股|银行|物业|科技|工程|院|所|局|厂|中心|酒店|园区|园)", s
     ):
         return ""
+    if not _LABELED_ORG_FORMAL_SUFFIX_RE.search(s):
+        if len(s) > 16:
+            return ""
+        for w, f in pseg.cut(s):
+            if w in brand_keywords:
+                continue
+            if f in ("v", "vd", "vg", "p", "c", "d", "r", "u", "m", "q", "f", "t"):
+                return ""
     return s
 
 
@@ -688,13 +832,13 @@ def _extract_brand_compounds(
     wl: Set[str],
 ) -> List[str]:
     """
-    Segmentation-aware extractor for enterprise brand keywords (e.g. '祥龙').
+    Segmentation-aware extractor for enterprise brand keywords (managed in Sensitive Dictionary as BRAND).
     Expands each unmasked occurrence of `brand` to its true semantic boundary:
-      - '北京祥龙资产经营有限责任公司' / '北京祥龙物流（集团）有限公司' / '祥龙集团'
-      - '北京祥龙物流园区' / '祥龙科技园' / '祥龙大厦' / '祥龙物流中心'
-      - '祥龙博瑞' / '祥龙物业' / '祥龙资产' / '祥龙物流' (subsidiary short names)
-      - Standalone '祥龙' when followed by non-entity words ('祥龙财务部' -> masks ONLY '祥龙',
-        leaving '财务部' intact; '祥龙所属全资子公司' -> masks ONLY '祥龙', leaving '全资子公司' intact!)
+      - '北京星辰资产经营有限责任公司' / '北京星辰物流（集团）有限公司' / '星辰集团'
+      - '北京星辰物流园区' / '星辰科技园' / '星辰大厦' / '星辰物流中心'
+      - '星辰物业' / '星辰资产' / '星辰物流' (subsidiary short names)
+      - Standalone brand when followed by non-entity words ('星辰财务部' -> masks ONLY '星辰',
+        leaving '财务部' intact; '星辰所属全资子公司' -> masks ONLY '星辰', leaving '全资子公司' intact!)
     Guarantees 0 leaked occurrences of `brand`.
     """
     if brand not in full_text or brand in wl:
@@ -714,7 +858,7 @@ def _extract_brand_compounds(
         rf"|物业服务中心|服务中心|物流中心|数据中心|管理中心|运营中心|研发中心|中心"
         rf"|大厦|广场|大楼|酒店|宾馆|基地|学院|研究院|设计院|公司))"
     )
-    # 2. Brand + business short name (e.g. 祥龙博瑞, 祥龙物业, 祥龙物流, 北京祥龙资产)
+    # 2. Brand + business short name (e.g. 星辰物业, 星辰物流, 北京星辰资产)
     short_sub_re = re.compile(
         rf"(?:(?:{geo_alt})?{eb}(?:{sub_alt})(?:[\u4e00-\u9fa5]{{0,2}}(?:公司|集团))?)"
     )
@@ -733,7 +877,7 @@ def _extract_brand_compounds(
     residual = _masked_residual()
     for m in compound_re.finditer(residual):
         cand = _balance_outer_parens(m.group(0))
-        # Ensure we didn't swallow a clause boundary or generic subsidiary after brand (e.g. "祥龙所属全资子公司")
+        # Ensure we didn't swallow a clause boundary or generic subsidiary after brand (e.g. "星辰所属全资子公司")
         if re.search(rf"{eb}(?:所属|下属|旗下|全资|控股|参股|一级|二级|三级|各级|内部|系统内|党委|员工)", cand):
             continue
         if cand and cand not in seen and cand not in already_found and cand not in wl:
@@ -747,7 +891,7 @@ def _extract_brand_compounds(
             seen.add(cand)
             found.append(cand)
 
-    # 3. If any standalone occurrence of `brand` still remains (e.g. "祥龙财务部", "祥龙所属全资子公司", "祥龙内部"),
+    # 3. If any standalone occurrence of `brand` still remains (e.g. "星辰财务部", "星辰所属全资子公司", "星辰内部"),
     # mask `brand` itself so ZERO occurrences of `brand` ever leak!
     residual = _masked_residual()
     if brand in residual and brand not in seen and brand not in already_found:
@@ -772,9 +916,9 @@ def _canonical_org_key(orig: str) -> str:
     """
     Normalize minor surface variants of the same organization so they REUSE the exact same
     desensitized placeholder across the document (maintaining reading coherence):
-      - '北京祥龙集团' and '祥龙集团' -> '祥龙集团'
-      - '北京祥龙资产经营有限责任公司' and '祥龙资产经营有限责任公司' -> '祥龙资产经营有限公司'
-      - '北京祥龙物流园区' and '祥龙物流园区' -> '祥龙物流园区'
+      - '北京星辰集团' and '星辰集团' -> '星辰集团'
+      - '北京星辰资产经营有限责任公司' and '星辰资产经营有限责任公司' -> '星辰资产经营有限公司'
+      - '北京星辰物流园区' and '星辰物流园区' -> '星辰物流园区'
     """
     s = _balance_outer_parens(orig.strip())
     for geo in sorted(_GEO_PREFIXES, key=len, reverse=True):
@@ -798,7 +942,7 @@ def _classify_org_base_label(orig: str, brand_keywords: Set[str]) -> str:
       - xxx研究院 / xxx设计院 -> 某研究院 / 某设计院
       - xxx大厦 / xxx广场 -> 某大厦 / 某广场
       - xxx医院 / xxx大学 / xxx酒店 / xxx中心 -> 某医院 / 某院校 / 某酒店 / 某中心
-      - standalone brand (e.g. '祥龙') -> 某企业
+      - standalone brand keyword -> 某企业
     """
     s = orig.strip()
     if s in brand_keywords:
@@ -839,11 +983,11 @@ def _classify_org_base_label(orig: str, brand_keywords: Set[str]) -> str:
 
 
 def _mask_person_name(orig: str) -> str:
-    clean = orig.strip()
-    if len(clean) >= 3 and clean[:2] in _COMPOUND_SURNAMES:
-        return f"{clean[:2]}某"
-    if len(clean) >= 2 and "\u4e00" <= clean[0] <= "\u9fa5":
-        return f"{clean[0]}某"
+    norm = re.sub(r"\s+", "", orig.strip())
+    if len(norm) >= 3 and norm[:2] in _COMPOUND_SURNAMES:
+        return f"{norm[:2]}某"
+    if len(norm) >= 2 and "\u4e00" <= norm[0] <= "\u9fa5":
+        return f"{norm[0]}某"
     return "某人员"
 
 
@@ -1083,7 +1227,7 @@ def detect_and_mask_blocks(
 ) -> Tuple[List[str], List[DetectedEntity], Dict[str, str]]:
     """
     Multi-layer local offline entity detection across all blocks (including headers & footers):
-      - Brand-anchored segmentation & compound expansion (e.g. '祥龙' + user custom brand terms)
+      - Brand-anchored segmentation & compound expansion (configured via Sensitive Dictionary BRAND terms)
       - Context-labeled parties/banks/units + full Chinese/English org & park recognition
       - Strict exclusion of internal departments (财务部/法务部...) and generic subsidiary phrases (全资子公司/控股子公司...)
       - Canonical entity deduplication so variants & aliases REUSE the exact same natural replacement
@@ -1094,12 +1238,15 @@ def detect_and_mask_blocks(
     if whitelist:
         wl.update(w.strip() for w in whitelist if w.strip())
 
-    # Active brand keywords = built-in defaults + short custom ORG/CUSTOM terms (minus whitelisted)
+    # Active brand keywords = configured BRAND terms + short custom ORG/CUSTOM terms (minus whitelisted)
     brand_keywords: Set[str] = {bk for bk in DEFAULT_BRAND_KEYWORDS if bk not in wl}
     if custom_terms:
         for term, etype in custom_terms:
             t = term.strip()
-            if 2 <= len(t) <= 6 and t not in wl and (etype in ("ORG", "CUSTOM", "")):
+            et_up = (etype or "").strip().upper()
+            if not t or t in wl:
+                continue
+            if et_up == "BRAND" or (2 <= len(t) <= 6 and et_up in ("ORG", "CUSTOM", "")):
                 brand_keywords.add(t)
                 jieba.add_word(t, freq=50000, tag="nt")
 
@@ -1150,7 +1297,7 @@ def detect_and_mask_blocks(
         if len(val) >= 5 and val not in wl and val not in found_order:
             found_order[val] = ("ORG", "NER")
 
-    # ---- Layer 2d: Brand-Anchored Compound Expansion (guarantees every '祥龙...' & standalone '祥龙' is caught cleanly!) ----
+    # ---- Layer 2d: Brand-Anchored Compound Expansion (catches every configured BRAND compound & standalone term!) ----
     for brand in sorted(brand_keywords, key=len, reverse=True):
         if brand not in full_text:
             continue
@@ -1171,35 +1318,16 @@ def detect_and_mask_blocks(
             or alias.isdigit()
         ):
             continue
-        ctx_before = full_text[max(0, m.start() - 60) : m.start()]
+        # Restrict parent-org lookup to the SAME line so blank templates or later definitions never link wrongly
+        ctx_before = full_text[max(0, m.start() - 80) : m.start()].rsplit("\n", 1)[-1]
         parent_org: Optional[str] = None
         for existing_orig, (existing_type, _) in found_order.items():
             if existing_type == "ORG" and existing_orig in ctx_before:
                 parent_org = existing_orig
                 break
-        if parent_org or full_text.count(alias) >= 2:
+        if parent_org:
             found_order[alias] = ("ORG", "NER")
-            if parent_org:
-                alias_parent_map[alias] = parent_org
-
-    # ---- Layer 2f: Strict Local jieba.posseg `nt` Assist (blocks departments & generic phrases!) ----
-    try:
-        for word, flag in pseg.cut(full_text):
-            if flag != "nt":
-                continue
-            w = word.strip()
-            if len(w) < 3 or w in wl or w in found_order:
-                continue
-            if _is_generic_org(w, wl, brand_keywords):
-                continue
-            # Reject government/ministry/bureau/committee terms from jieba nt
-            if w.endswith(("部", "处", "科", "室", "厅", "局", "委", "办", "会", "院", "所", "中心", "协会", "学会", "联盟")):
-                continue
-            if any(w in existing and existing != w for existing, (et, _) in found_order.items() if et == "ORG"):
-                continue
-            found_order[w] = ("ORG", "NER")
-    except Exception:
-        pass
+            alias_parent_map[alias] = parent_org
 
     # Prune redundant ORG fragments that NEVER appear independently outside a longer detected ORG
     org_keys = [k for k, (et, _) in found_order.items() if et == "ORG"]
@@ -1220,13 +1348,21 @@ def detect_and_mask_blocks(
 
     # ---- Layer 3: Labeled Person & Address ----
     for m in _PERSON_LABEL_PATTERN.finditer(full_text):
-        val = m.group(1).strip()
-        if len(val) >= 2 and val not in wl and val not in found_order:
+        val = _clean_labeled_person(m.group(2), m.group(1), wl)
+        if val and val not in found_order:
             found_order[val] = ("PERSON", "NER")
 
     for m in _ADDRESS_LABEL_PATTERN.finditer(full_text):
         val = m.group(1).strip()
-        if len(val) >= 6 and val not in wl and val not in found_order:
+        if (
+            len(val) >= 6
+            and val not in wl
+            and val not in found_order
+            and _ADDRESS_GEO_MARKER_RE.search(val)
+            and not any(val.startswith(r) for r in _CONTRACT_ROLE_NOUNS)
+            and not val.startswith("法定代表人")
+            and not any(bad in val for bad in _ADDRESS_ROLE_FORBIDDEN)
+        ):
             found_order[val] = ("ADDRESS", "NER")
 
     # ---- Layer 3b: Amount Strategy ----
@@ -1258,7 +1394,7 @@ def detect_and_mask_blocks(
 
     # ---- Canonical Grouping & Coherent Placeholder Reuse ----
     # Step 1: Map every ORG entity to its canonical identity key so surface variants & aliases
-    # reuse the EXACT SAME placeholder (e.g. 北京祥龙集团 & 祥龙集团 -> 某集团; 全称 & 简称 -> 某公司A)
+    # reuse the EXACT SAME placeholder (e.g. 北京星辰集团 & 星辰集团 -> 某集团; 全称 & 简称 -> 某公司A)
     canonical_for_org: Dict[str, str] = {}
     for orig, (etype, _) in found_order.items():
         if etype != "ORG":
@@ -1268,7 +1404,7 @@ def detect_and_mask_blocks(
         else:
             canonical_for_org[orig] = _canonical_org_key(orig)
 
-    # Also link brand subsidiary short names (e.g. 祥龙物流) to their matching full company (e.g. 北京祥龙物流有限公司)
+    # Also link brand subsidiary short names (e.g. 星辰物流) to their matching full company (e.g. 北京星辰物流有限公司)
     full_org_canonicals = [
         (orig, canonical_for_org[orig])
         for orig, (et, _) in found_order.items()

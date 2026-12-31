@@ -30,6 +30,9 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
     llm_main_model: '',
     llm_verifier_model: '',
     llm_fast_model: '',
+    audit_speed_mode: 'BALANCED' as 'FAST' | 'BALANCED' | 'THOROUGH',
+    llm_max_concurrency: 8,
+    llm_timeout_seconds: 90,
   });
   const [testingConn, setTestingConn] = useState(false);
   const [connResult, setConnResult] = useState<{
@@ -38,6 +41,21 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
     latency_ms: number;
     reply_preview: string;
     error: string;
+    main_result?: {
+      ok: boolean;
+      model: string;
+      latency_ms: number;
+      reply_preview: string;
+      error: string;
+    };
+    verifier_result?: {
+      ok: boolean;
+      model: string;
+      latency_ms: number;
+      reply_preview: string;
+      error: string;
+      reused_from_main?: boolean;
+    };
   } | null>(null);
 
   const [embForm, setEmbForm] = useState({
@@ -68,6 +86,9 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
         llm_main_model: st.llm_main_model,
         llm_verifier_model: st.llm_verifier_model,
         llm_fast_model: st.llm_fast_model,
+        audit_speed_mode: st.audit_speed_mode || 'BALANCED',
+        llm_max_concurrency: st.llm_max_concurrency ?? 8,
+        llm_timeout_seconds: st.llm_timeout_seconds ?? 90,
       });
       setEmbForm({
         embedding_provider: st.embedding_provider || 'LOCAL_HASH',
@@ -90,6 +111,9 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
       llm_main_model: llmForm.llm_main_model,
       llm_verifier_model: llmForm.llm_verifier_model,
       llm_fast_model: llmForm.llm_fast_model,
+      audit_speed_mode: llmForm.audit_speed_mode,
+      llm_max_concurrency: llmForm.llm_max_concurrency,
+      llm_timeout_seconds: llmForm.llm_timeout_seconds,
     };
     if (llmForm.llm_api_key.trim()) {
       payload.llm_api_key = llmForm.llm_api_key.trim();
@@ -113,12 +137,17 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
         llm_api_key: llmForm.llm_api_key.trim() || undefined,
         llm_base_url: llmForm.llm_base_url.trim() || undefined,
         llm_main_model: llmForm.llm_main_model.trim() || undefined,
+        llm_verifier_model: llmForm.llm_verifier_model.trim() || undefined,
       });
       setConnResult(res);
       if (res.ok) {
-        notify('success', `API 连通成功（${res.latency_ms}ms）`, `模型 ${res.model} 响应正常`);
+        notify(
+          'success',
+          `主模型与复核模型均连通成功（${res.latency_ms}ms）`,
+          `主模型 ${res.main_result?.model || res.model} · 复核模型 ${res.verifier_result?.model || res.model}`
+        );
       } else {
-        notify('error', 'API 连通测试未通过', res.error);
+        notify('error', 'API 连通测试未完全通过', res.error);
       }
     } catch (err) {
       notify('error', '连通测试异常', err instanceof Error ? err.message : undefined);
@@ -276,7 +305,7 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
             />
           </div>
           <div className="md:col-span-2">
-            <label className="block text-slate-600 mb-1">轻量提取模型（AI 提炼制度规则草稿）</label>
+            <label className="block text-slate-600 mb-1">轻量提取模型（AI 提炼制度规则草稿 & RAG 并发排查）</label>
             <input
               disabled={!canWrite}
               value={llmForm.llm_fast_model}
@@ -284,26 +313,139 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono disabled:bg-slate-50"
             />
           </div>
+
+          <div className="md:col-span-2 pt-2 border-t border-slate-100 grid grid-cols-1 md:grid-cols-12 gap-4">
+            <div className="md:col-span-6">
+              <label className="block text-slate-600 mb-1.5 font-medium">
+                审查速度模式（影响深度思考开关与 Verifier 复核范围）
+              </label>
+              <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-lg">
+                {(
+                  [
+                    ['FAST', '极速模式 (~15s)'],
+                    ['BALANCED', '均衡推荐 (~30s)'],
+                    ['THOROUGH', '深度复核 (全量)'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    disabled={!canWrite}
+                    onClick={() => setLlmForm({ ...llmForm, audit_speed_mode: key })}
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors ${
+                      llmForm.audit_speed_mode === key
+                        ? 'bg-white text-blue-700 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                {llmForm.audit_speed_mode === 'FAST'
+                  ? 'Checklist + RAG 全并发直出并关闭慢速思维链，跳过 Verifier，最快出报告。'
+                  : llmForm.audit_speed_mode === 'THOROUGH'
+                  ? '开启完整深度思考并对全部非合规/缺失/存疑项做独立 Verifier 反证复核，耗时最长。'
+                  : '推荐：Checklist + RAG 并发加速，仅将「不合规」与「高风险缺失」合并为 1 批快速 Verifier 复核（提速 5-10 倍）。'}
+              </p>
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block text-slate-600 mb-1.5 font-medium">最大并发数（1–12）</label>
+              <input
+                type="number"
+                min={1}
+                max={12}
+                disabled={!canWrite}
+                value={llmForm.llm_max_concurrency}
+                onChange={(e) =>
+                  setLlmForm({
+                    ...llmForm,
+                    llm_max_concurrency: Math.max(1, Math.min(12, Number(e.target.value) || 8)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono disabled:bg-slate-50"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">推荐 8（每批 9 条规则，1 波跑完）</p>
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block text-slate-600 mb-1.5 font-medium">单次请求超时（秒）</label>
+              <input
+                type="number"
+                min={20}
+                max={300}
+                disabled={!canWrite}
+                value={llmForm.llm_timeout_seconds}
+                onChange={(e) =>
+                  setLlmForm({
+                    ...llmForm,
+                    llm_timeout_seconds: Math.max(20, Math.min(300, Number(e.target.value) || 90)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono disabled:bg-slate-50"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">深度思考模型建议 90–150 秒</p>
+            </div>
+          </div>
         </div>
 
         {connResult && (
           <div
-            className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
+            className={`p-3 rounded-lg border text-xs space-y-1.5 ${
               connResult.ok
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
             }`}
           >
-            {connResult.ok ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            {connResult.main_result && connResult.verifier_result ? (
+              <>
+                <div className="flex items-center gap-2">
+                  {connResult.main_result.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  )}
+                  <span>
+                    <strong>主模型（{connResult.main_result.model}）：</strong>
+                    {connResult.main_result.ok
+                      ? `连通成功 · ${connResult.main_result.latency_ms}ms · 响应「${connResult.main_result.reply_preview}」`
+                      : `失败 · ${connResult.main_result.error}`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {connResult.verifier_result.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  )}
+                  <span>
+                    <strong>复核模型（{connResult.verifier_result.model}）：</strong>
+                    {connResult.verifier_result.reused_from_main
+                      ? connResult.verifier_result.ok
+                        ? '与主模型相同 · 已同步校验通过'
+                        : '与主模型相同 · 未通过'
+                      : connResult.verifier_result.ok
+                      ? `连通成功 · ${connResult.verifier_result.latency_ms}ms · 响应「${connResult.verifier_result.reply_preview}」`
+                      : `失败 · ${connResult.verifier_result.error}`}
+                  </span>
+                </div>
+              </>
             ) : (
-              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+              <div className="flex items-center gap-2">
+                {connResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                )}
+                <span>
+                  {connResult.ok
+                    ? `连通成功 · 模型 ${connResult.model} · 延迟 ${connResult.latency_ms}ms · 响应「${connResult.reply_preview}」`
+                    : `连通失败：${connResult.error}`}
+                </span>
+              </div>
             )}
-            <span>
-              {connResult.ok
-                ? `连通成功 · 模型 ${connResult.model} · 延迟 ${connResult.latency_ms}ms · 响应「${connResult.reply_preview}」`
-                : `连通失败：${connResult.error}`}
-            </span>
           </div>
         )}
 

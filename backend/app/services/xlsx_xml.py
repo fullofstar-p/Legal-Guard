@@ -59,6 +59,32 @@ class ParsedSheet:
     suggested_mapping: Dict[str, Optional[int]]
 
 
+def _clean_excel_cell_text(raw: str) -> str:
+    """Normalize Excel XML line breaks & escape artifacts (_x000D_) cleanly."""
+    if not raw:
+        return ""
+    s = raw.replace("_x000D_", "\n").replace("\r\n", "\n").replace("\r", "\n")
+    return s.strip()
+
+
+def normalize_multi_value_cell(raw: str, sep: str = "、") -> str:
+    """
+    Normalize multi-line / multi-space Excel cells (e.g. `归口部门`:
+    '经营管理部\\n资产管理部\\n运输管理部' or '资产管理部         运输管理部')
+    into clean delimiter-separated values ('经营管理部、资产管理部、运输管理部').
+    """
+    cleaned = _clean_excel_cell_text(raw)
+    if not cleaned:
+        return ""
+    parts = re.split(r"[\n\t]+|[ \u3000]{2,}|[、，,;/；]+", cleaned)
+    seen: List[str] = []
+    for p in parts:
+        item = p.strip()
+        if item and item not in seen:
+            seen.append(item)
+    return sep.join(seen)
+
+
 def _read_shared_strings(zin: zipfile.ZipFile) -> List[str]:
     if "xl/sharedStrings.xml" not in zin.namelist():
         return []
@@ -67,7 +93,7 @@ def _read_shared_strings(zin: zipfile.ZipFile) -> List[str]:
     for si in root.findall(_m("si")):
         # Handles both plain <t> and rich-text <r><t>...</t></r>
         parts = [t.text or "" for t in si.iter(_m("t"))]
-        out.append("".join(parts))
+        out.append(_clean_excel_cell_text("".join(parts)))
     return out
 
 
@@ -141,7 +167,7 @@ def _parse_sheet_grid(sheet_xml: bytes, shared_strings: List[str]) -> List[List[
                 else:
                     val = raw_v
 
-            cleaned = val.strip()
+            cleaned = _clean_excel_cell_text(val)
             if cleaned:
                 cells[(r_idx, c_idx)] = cleaned
                 if r_idx > max_row:
