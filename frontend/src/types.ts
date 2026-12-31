@@ -77,6 +77,18 @@ export interface SecurityAuditLogItem {
   created_at: string | null;
 }
 
+export interface DocTypeItem {
+  id: string;
+  code: string;
+  name: string;
+  description: string;
+  sort_order: number;
+  is_system: boolean;
+  rule_set_count: number;
+  task_count: number;
+  created_at: string | null;
+}
+
 export interface RuleSet {
   id: string;
   name: string;
@@ -128,13 +140,13 @@ export interface DashboardData {
     scanned_pdf_ready: boolean;
     engine_label: string;
   };
-  samples: Array<{
-    key: string;
-    title: string;
-    desc: string;
-    doc_type: string;
-    party_stance: string;
-  }>;
+}
+
+export interface TaskRuleSetRef {
+  id: string;
+  name: string;
+  doc_type: string;
+  party_stance: string;
 }
 
 export interface TaskListItem {
@@ -143,6 +155,8 @@ export interface TaskListItem {
   file_ext: string;
   doc_type: string;
   party_stance: string;
+  rule_set_ids?: string[];
+  rule_sets?: TaskRuleSetRef[];
   amount_strategy: string;
   status: 'PARSING' | 'AWAITING_CONFIRM' | 'AUDITING' | 'COMPLETED' | 'FAILED';
   progress_pct: number;
@@ -185,7 +199,7 @@ export interface DesensitizationPreview {
   blocks: Array<{
     id: string;
     order_index: number;
-    block_type: 'heading' | 'paragraph' | 'table';
+    block_type: 'heading' | 'paragraph' | 'table' | 'header' | 'footer';
     section_path: string;
     page_num: number;
     raw_text: string;
@@ -239,6 +253,8 @@ export interface ReviewWorkspaceData {
     file_ext: string;
     doc_type: string;
     party_stance: string;
+    rule_set_ids?: string[];
+    rule_sets?: TaskRuleSetRef[];
     status: string;
     used_demo_mode: boolean;
     has_tracked_changes: boolean;
@@ -256,7 +272,7 @@ export interface ReviewWorkspaceData {
   blocks: Array<{
     id: string;
     order_index: number;
-    block_type: 'heading' | 'paragraph' | 'table';
+    block_type: 'heading' | 'paragraph' | 'table' | 'header' | 'footer';
     section_path: string;
     page_num: number;
     text: string;

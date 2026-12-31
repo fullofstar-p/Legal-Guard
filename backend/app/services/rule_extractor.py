@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.models import ComplianceRule, KBChunk, KBDocument, RuleSet
 from app.services.llm_client import LLMRuntimeConfig, invoke_llm_http, load_llm_config
-from app.services.retriever import tokenize_zh
+from app.services.retriever import extract_key_terms
 
 
 _RULE_EXTRACT_SYSTEM_PROMPT = """你是一位资深中国企业法务与合规制度专家。
@@ -148,12 +148,7 @@ def _local_extract_rules_from_chunks(
         else:
             redline_desc = f"待审文档未满足「{clean_title}」要求，或存在与本条制度相悖的约定。"
 
-        tokens = [
-            t
-            for t in tokenize_zh(f"{clean_title} {ch.content}")
-            if len(t) >= 2 and t not in _STOP_TOKENS and not t.isdigit()
-        ]
-        keywords = [tok for tok, _ in Counter(tokens).most_common(6)]
+        keywords = extract_key_terms(f"{clean_title} {ch.content}", top_k=6)
 
         extracted.append(
             {

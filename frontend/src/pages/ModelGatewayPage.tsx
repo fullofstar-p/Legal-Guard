@@ -438,7 +438,7 @@ export function ModelGatewayPage({ currentUser, onSettingsUpdated }: ModelGatewa
               1) 下载安装 Ollama 后在终端执行：<code className="px-1.5 py-0.5 bg-white border border-slate-200 rounded">ollama pull bge-m3</code>（语义向量模型，约 1.2GB）
             </div>
             <div className="font-mono text-slate-700">
-              2) 若推理也需 100% 离线，可执行：<code className="px-1.5 py-0.5 bg-white border border-slate-200 rounded">ollama pull qwen2.5:7b</code>，并在上方大模型预设点选「本地 Ollama」
+              2) 若推理也需 100% 离线，可执行：<code className="px-1.5 py-0.5 bg-white border border-slate-200 rounded">ollama pull qwen3:8b</code>（或 <code className="px-1.5 py-0.5 bg-white border border-slate-200 rounded">qwen3:14b</code>），并在上方大模型预设点选「本地 Ollama」
             </div>
           </div>
         )}

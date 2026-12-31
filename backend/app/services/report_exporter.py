@@ -4,11 +4,20 @@ import html
 import io
 import json
 from pathlib import Path
+import re
 from typing import Dict, List, Optional, Tuple
 
 from app.models import AuditFinding, AuditTask, DocumentBlock
 from app.services.desensitizer import restore_text
-from app.services.docx_xml import inject_native_comments, write_simple_docx
+from app.services.docx_xml import (
+    create_desensitized_docx,
+    create_desensitized_pptx,
+    create_desensitized_xlsx,
+    desensitize_xml_bytes,
+    inject_native_comments,
+    write_simple_docx,
+)
+from app.services.office_converter import convert_doc_to_docx_lossless
 
 _STATUS_LABEL = {
     "COMPLIANT": "合规",
@@ -22,6 +31,135 @@ _SEV_LABEL = {
     "LOW": "低风险",
 }
 
+_GENERIC_SECTION_NAMES = {"", "文档开头", "正文", "幻灯片首页", "文档页眉", "文档页脚"}
+_SINGLE_TAG_RE = re.compile(r"\[?B(\d{3,4})\]?", re.IGNORECASE)
+# Fix LLM range typos where the second tag omits 'B', e.g. "[B059]-[062]" or "B059-062"
+_RANGE_TYPO_RE = re.compile(r"(\[?B\d{3,4}\]?\s*[-–—~至]\s*\[?)(\d{3,4})(\]?)", re.IGNORECASE)
+# Stray structural markup placeholders occasionally emitted by LLMs (e.g. "[List]", "[Table]")
+_STRAY_LLM_MARKER_RE = re.compile(
+    r"\[(?:List|Table|Section|Clause|Para|Paragraph|Block|Item|Header|Footer|Chart|Figure|Appendix)\]",
+    re.IGNORECASE,
+)
+_QUOTE_PREFIX_TAG_RE = re.compile(
+    r"^\s*\[?B\d{3,4}\]?\s*(?:[（(]\s*章节[：:]\s*[^）)]+[）)]\s*)?[:：]?\s*",
+    re.IGNORECASE,
+)
+_TAG_UNIT = r"(?:(?:第|段落|附?表|表格)\s*)?\[?B\d{3,4}\]?(?:\s*(?:段落|段))?"
+_TAG_SEP = r"(?:\s*(?:[、,，/和及与至\-–—~]|(?:以及|及|和|与)?(?:附?表|表格))\s*|\s*)"
+_PAREN_TAGS_RE = re.compile(
+    rf"[（(]\s*(?:(?:详?见|参见|见|如|位于|在)\s*)?{_TAG_UNIT}(?:{_TAG_SEP}{_TAG_UNIT})*\s*[）)]",
+    re.IGNORECASE,
+)
+_INLINE_TAGS_RE = re.compile(
+    rf"{_TAG_UNIT}(?:{_TAG_SEP}{_TAG_UNIT})*",
+    re.IGNORECASE,
+)
+
+
+def build_block_tag_section_map(blocks: Optional[List[DocumentBlock]]) -> Dict[str, str]:
+    """
+    Reconstructs the exact `B001 -> 真实章节名` mapping matching `audit_engine.py`'s
+    full-document batch prompt numbering.
+    """
+    if not blocks:
+        return {}
+    ordered = sorted(blocks, key=lambda b: b.order_index)
+    substantive = [b for b in ordered if b.block_type not in {"heading", "header", "footer"}] or ordered
+    tag_map: Dict[str, str] = {}
+    for idx, b in enumerate(substantive, start=1):
+        sec = (b.section_path or "").strip()
+        if sec in _GENERIC_SECTION_NAMES:
+            sec = ""
+        elif len(sec) > 28:
+            sec = sec[:28].rstrip() + "…"
+        tag_map[f"B{idx:03d}"] = sec
+    return tag_map
+
+
+def clean_internal_block_tags(
+    text: str,
+    tag_to_section: Optional[Dict[str, str]] = None,
+    *,
+    is_quote: bool = False,
+) -> str:
+    """
+    Replaces internal LLM anchor IDs (`B001`, `[B003]`, `[B059]-[062]`, `[B007][B054]`,
+    `（见[B007][B054]及表[B009]）`) with human-readable document section names (or cleanly
+    removes them when no section title exists) and strips stray LLM structural markers
+    like `[List]` / `[Table]`.
+    """
+    if not text:
+        return text
+
+    out = _STRAY_LLM_MARKER_RE.sub("", text)
+    if not _SINGLE_TAG_RE.search(out):
+        return out.strip()
+
+    if is_quote:
+        return _QUOTE_PREFIX_TAG_RE.sub("", out).strip()
+
+    # Normalize range typos like "[B059]-[062]" -> "[B059]-[B062]"
+    out = _RANGE_TYPO_RE.sub(r"\1B\2\3", out)
+    tmap = tag_to_section or {}
+
+    def _resolve_sections(span: str) -> List[str]:
+        seen: List[str] = []
+        for m in _SINGLE_TAG_RE.finditer(span):
+            tag = f"B{int(m.group(1)):03d}"
+            sec = tmap.get(tag, "")
+            if sec and sec not in seen:
+                seen.append(sec)
+        return seen
+
+    def _format_secs(secs: List[str]) -> str:
+        if len(secs) > 3:
+            return "、".join(f"「{s}」" for s in secs[:3]) + "等"
+        return "、".join(f"「{s}」" for s in secs)
+
+    def _replace_paren(m: re.Match) -> str:
+        raw = m.group(0)
+        secs = _resolve_sections(raw)
+        if not secs:
+            return ""
+        joined = _format_secs(secs)
+        has_see = any(k in raw for k in ("详见", "参见", "见", "如"))
+        return f"（见{joined}）" if has_see else f"（{joined}）"
+
+    def _replace_inline(m: re.Match) -> str:
+        raw = m.group(0)
+        secs = _resolve_sections(raw)
+        if secs:
+            return _format_secs(secs)
+        if "表" in raw:
+            return "相关表格"
+        if "段" in raw or raw.startswith("第"):
+            return "相关段落"
+        return "相关条款"
+
+    out = _PAREN_TAGS_RE.sub(_replace_paren, out)
+    out = _INLINE_TAGS_RE.sub(_replace_inline, out)
+    # Clean minor phrasing artifacts after tag removal/replacement
+    out = re.sub(r"(?:详?见|参见)\s*(?=[，,。；;：:\s]|$)", "", out)
+    out = re.sub(r"「([^」]+)」\s*(?:段落|段)(?!落)", r"「\1」", out)
+    out = re.sub(r"(?:相关条款|相关段落)(?:\s*[、,，及和与]?\s*(?:相关条款|相关段落))+", "相关条款", out)
+    out = re.sub(r"[（(]\s*[）)]", "", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
+
+
+def _format_finding_text(
+    text: str,
+    mapping: Dict[str, str],
+    tag_to_section: Optional[Dict[str, str]] = None,
+    *,
+    is_quote: bool = False,
+) -> str:
+    return clean_internal_block_tags(
+        restore_text(text, mapping),
+        tag_to_section,
+        is_quote=is_quote,
+    )
+
 
 def export_annotated_docx(
     task: AuditTask,
@@ -29,33 +167,56 @@ def export_annotated_docx(
     findings: List[AuditFinding],
     mapping: Dict[str, str],
     output_path: Path,
+    only_accepted: bool = False,
 ) -> Path:
     """
-    Injects native Word OpenXML Comments directly into a copy of the original .docx file,
-    preserving 100% of original typography, tables, and layout.
+    Injects native Word OpenXML Comments directly into a copy of the original `.docx` file
+    (or losslessly converted `.doc` -> `.docx`), preserving 100% of original typography,
+    tables, headers, footers, and layout.
     """
     src = Path(task.file_path)
-    if not src.exists() or src.suffix.lower() != ".docx":
-        raise ValueError("仅支持对原始上传的 .docx Word 文档回写原生批注")
+    ext = src.suffix.lower()
+    if not src.exists() or ext not in {".docx", ".doc"}:
+        raise ValueError("仅支持对原始上传的 .doc / .docx Word 文档回写原生批注")
+
+    target_docx = src
+    if ext == ".doc":
+        cache_docx = output_path.parent / f"{task.id}_source_converted.docx"
+        if not convert_doc_to_docx_lossless(src, cache_docx, cache_path=cache_docx):
+            raise ValueError("当前服务器未检测到 WPS/Word/LibreOffice，无法将老版 .doc 无损转换为带批注 .docx")
+        target_docx = cache_docx
 
     block_by_id = {b.id: b for b in blocks}
-    actionable = [
-        f
-        for f in findings
-        if f.human_review_status != "FALSE_POSITIVE"
-        and (f.human_override_status or f.status) in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"}
-    ]
+    tag_to_section = build_block_tag_section_map(blocks)
+    if only_accepted:
+        actionable = [
+            f
+            for f in findings
+            if f.human_review_status == "ACCEPTED"
+            and (f.human_override_status or f.status) in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"}
+        ]
+        if not actionable:
+            raise ValueError("当前尚未采纳任何修改建议，请先点击「采纳建议」或导出全部风险批注")
+    else:
+        actionable = [
+            f
+            for f in findings
+            if f.human_review_status != "FALSE_POSITIVE"
+            and (f.human_override_status or f.status) in {"NON_COMPLIANT", "MISSING", "UNCERTAIN"}
+        ]
 
-    comments_payload: List[Tuple[Optional[str], List[str]]] = []
+    comments_payload: List[Tuple[Optional[str], str, List[str]]] = []
     for finding in actionable:
         eff_status = finding.human_override_status or finding.status
         conf_pct = int(round(finding.confidence_score * 100))
-        restored_analysis = restore_text(finding.analysis, mapping)
-        restored_suggestion = restore_text(finding.suggestion, mapping)
-        restored_verifier = restore_text(finding.verifier_notes, mapping)
+        restored_quote = _format_finding_text(finding.quoted_text, mapping, tag_to_section, is_quote=True)
+        restored_analysis = _format_finding_text(finding.analysis, mapping, tag_to_section)
+        restored_suggestion = _format_finding_text(finding.suggestion, mapping, tag_to_section)
+        restored_verifier = _format_finding_text(finding.verifier_notes, mapping, tag_to_section)
 
+        accepted_tag = " · 已采纳" if finding.human_review_status == "ACCEPTED" else ""
         lines = [
-            f"【{_STATUS_LABEL.get(eff_status, eff_status)} | {_SEV_LABEL.get(finding.severity, finding.severity)} | 置信度 {conf_pct}%】",
+            f"【{_STATUS_LABEL.get(eff_status, eff_status)} | {_SEV_LABEL.get(finding.severity, finding.severity)} | 置信度 {conf_pct}%{accepted_tag}】",
             f"规则：{finding.rule_code} {finding.rule_title}",
         ]
         if finding.owner_department:
@@ -73,9 +234,197 @@ def export_annotated_docx(
 
         blk = block_by_id.get(finding.block_id) if finding.block_id else None
         xpath = blk.xml_xpath if blk else None
-        comments_payload.append((xpath, lines))
+        comments_payload.append((xpath, restored_quote, lines))
 
-    return inject_native_comments(src, output_path, comments_payload, author="法智合规 AI")
+    return inject_native_comments(target_docx, output_path, comments_payload, author="法智合规 AI")
+
+
+def _parse_table_lines(table_text: str) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for raw_line in (table_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Skip Markdown header separator lines like "| --- | --- |"
+        if all(ch in "|-: \t" for ch in line):
+            continue
+        if line.startswith("|") and line.endswith("|"):
+            line = line[1:-1]
+        cells = [c.strip() for c in line.split("|")]
+        if any(cells):
+            rows.append(cells)
+    if not rows:
+        return []
+    col_count = max(len(r) for r in rows)
+    return [r + [""] * (col_count - len(r)) for r in rows]
+
+
+def _extract_active_replacements(entities: List[dict]) -> List[Tuple[str, str]]:
+    return [
+        (str(e.get("original", "")), str(e.get("placeholder", "")))
+        for e in entities
+        if e.get("enabled", True) and e.get("original") and e.get("placeholder")
+    ]
+
+
+def _replace_plain_text(raw: str, replacements: List[Tuple[str, str]]) -> str:
+    ordered = sorted(
+        [(o, p) for o, p in replacements if o and p and o != p],
+        key=lambda x: len(x[0]),
+        reverse=True,
+    )
+    if not ordered or not raw:
+        return raw
+    rep_map = {o: p for o, p in ordered}
+    pat = re.compile("|".join(re.escape(o) for o, _ in ordered))
+    return pat.sub(lambda m: rep_map[m.group(0)], raw)
+
+
+def _build_structured_desensitized_docx(
+    task: AuditTask,
+    blocks: List[DocumentBlock],
+    output_path: Path,
+) -> Path:
+    elements: List[Tuple[str, object]] = []
+    elements.append(("title", f"{Path(task.file_name).stem}（脱敏版）"))
+    for blk in sorted(blocks, key=lambda b: b.order_index):
+        txt = (blk.desensitized_text or "").strip()
+        if not txt:
+            continue
+        if blk.block_type == "heading":
+            elements.append(("h1", txt))
+        elif blk.block_type == "table":
+            rows = _parse_table_lines(txt)
+            if rows:
+                elements.append(("table", rows))
+            else:
+                elements.append(("p", txt))
+        else:
+            elements.append(("p", txt))
+    return write_simple_docx(output_path, elements)
+
+
+def export_desensitized_docx(
+    task: AuditTask,
+    blocks: List[DocumentBlock],
+    entities: List[dict],
+    output_path: Path,
+) -> Tuple[Path, bool]:
+    """
+    Exports the desensitized document as a `.docx` file while preserving 100% of original
+    fonts, styles, tables, headers, footers, images, and layout whenever possible:
+      - `.docx`: surgical byte-preserving OpenXML replacement directly on the original file.
+      - `.doc`: lossless conversion via local WPS/LibreOffice/Word (or direct copy for
+        disguised `.docx`), cached per task, followed by surgical byte-preserving replacement.
+      - Fallback (`.pdf` or `.doc` on headless machines without Office/LibreOffice): clean
+        structured `.docx` from desensitized blocks.
+
+    Returns `(output_path, format_preserved)`.
+    """
+    src = Path(task.file_path)
+    active_replacements = _extract_active_replacements(entities)
+
+    if src.exists() and src.suffix.lower() == ".docx":
+        return create_desensitized_docx(src, output_path, active_replacements), True
+
+    if src.exists() and src.suffix.lower() == ".doc":
+        cache_docx = output_path.parent / f"{task.id}_source_converted.docx"
+        if convert_doc_to_docx_lossless(src, cache_docx, cache_path=cache_docx):
+            return create_desensitized_docx(cache_docx, output_path, active_replacements), True
+
+    return _build_structured_desensitized_docx(task, blocks, output_path), False
+
+
+def export_desensitized_native(
+    task: AuditTask,
+    blocks: List[DocumentBlock],
+    entities: List[dict],
+    exports_dir: Path,
+) -> Tuple[Path, str, str, bool]:
+    """
+    Exports the desensitized document in its ORIGINAL format whenever supported,
+    preserving 100% of fonts, layout, styles, tables, headers, footers, slides, or sheets:
+      - `.docx` -> `{stem}_脱敏版.docx` (surgical byte-preserving OpenXML)
+      - `.doc`  -> `{stem}_脱敏版.docx` (lossless WPS/LibreOffice/Word -> surgical OpenXML)
+                   or `{stem}_脱敏版.doc` (Word 2003 XML surgical replacement)
+      - `.pptx` -> `{stem}_脱敏版.pptx` (surgical byte-preserving OpenXML slides/notes/charts)
+      - `.xlsx` -> `{stem}_脱敏版.xlsx` (surgical byte-preserving OpenXML sheets/styles/formulas)
+      - `.txt` / `.md` -> `{stem}_脱敏版{ext}` (verbatim whitespace & Markdown preservation)
+      - `.pdf`  -> `{stem}_脱敏版.docx` (structured fallback)
+
+    Returns `(output_path, download_filename, media_type, format_preserved)`.
+    """
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    src = Path(task.file_path)
+    ext = (task.file_ext or src.suffix or ".docx").lower()
+    stem = Path(task.file_name).stem
+    active_replacements = _extract_active_replacements(entities)
+
+    docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    pptx_mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    if src.exists() and ext == ".docx":
+        out = exports_dir / f"{task.id}_desensitized.docx"
+        create_desensitized_docx(src, out, active_replacements)
+        return out, f"{stem}_脱敏版.docx", docx_mime, True
+
+    if src.exists() and ext == ".doc":
+        cache_docx = exports_dir / f"{task.id}_source_converted.docx"
+        if convert_doc_to_docx_lossless(src, cache_docx, cache_path=cache_docx):
+            out = exports_dir / f"{task.id}_desensitized.docx"
+            create_desensitized_docx(cache_docx, out, active_replacements)
+            return out, f"{stem}_脱敏版.docx", docx_mime, True
+
+        # Pure-Python lossless fallback for Word 2003 XML saved as `.doc`
+        raw_head = src.read_bytes()[:2048]
+        if b"<w:wordDocument" in raw_head or b"word/2003/wordml" in raw_head:
+            out = exports_dir / f"{task.id}_desensitized.doc"
+            new_bytes, _ = desensitize_xml_bytes(
+                src.read_bytes(), active_replacements, [("w:p", "w:t", True)]
+            )
+            out.write_bytes(new_bytes)
+            return out, f"{stem}_脱敏版.doc", "application/msword", True
+
+        out = exports_dir / f"{task.id}_desensitized.docx"
+        _build_structured_desensitized_docx(task, blocks, out)
+        return out, f"{stem}_脱敏版.docx", docx_mime, False
+
+    if src.exists() and ext == ".pptx":
+        out = exports_dir / f"{task.id}_desensitized.pptx"
+        create_desensitized_pptx(src, out, active_replacements)
+        return out, f"{stem}_脱敏版.pptx", pptx_mime, True
+
+    if src.exists() and ext == ".xlsx":
+        out = exports_dir / f"{task.id}_desensitized.xlsx"
+        create_desensitized_xlsx(src, out, active_replacements)
+        return out, f"{stem}_脱敏版.xlsx", xlsx_mime, True
+
+    if src.exists() and ext in {".txt", ".md"}:
+        out = exports_dir / f"{task.id}_desensitized{ext}"
+        raw_text = src.read_text(encoding="utf-8", errors="ignore")
+        out.write_text(_replace_plain_text(raw_text, active_replacements), encoding="utf-8")
+        mime = "text/markdown; charset=utf-8" if ext == ".md" else "text/plain; charset=utf-8"
+        return out, f"{stem}_脱敏版{ext}", mime, True
+
+    out = exports_dir / f"{task.id}_desensitized.docx"
+    _build_structured_desensitized_docx(task, blocks, out)
+    return out, f"{stem}_脱敏版.docx", docx_mime, False
+
+
+def export_desensitized_text(
+    task: AuditTask,
+    blocks: List[DocumentBlock],
+) -> bytes:
+    """Exports the desensitized document as a clean UTF-8 plain text file."""
+    lines: List[str] = []
+    for blk in sorted(blocks, key=lambda b: b.order_index):
+        txt = (blk.desensitized_text or "").strip()
+        if not txt:
+            continue
+        lines.append(txt)
+    content = "\n\n".join(lines) + "\n"
+    return content.encode("utf-8")
 
 
 def export_summary_report_docx(
@@ -83,8 +432,10 @@ def export_summary_report_docx(
     findings: List[AuditFinding],
     mapping: Dict[str, str],
     output_path: Path,
+    blocks: Optional[List[DocumentBlock]] = None,
 ) -> Path:
     """Generates a structured, executive-ready Word Compliance Audit Report with restored real entities."""
+    tag_to_section = build_block_tag_section_map(blocks)
     elements: List[Tuple[str, object]] = []
     elements.append(("title", f"合规审查报告：{task.file_name}"))
     elements.append(
@@ -163,11 +514,11 @@ def export_summary_report_docx(
             if f.source_citation:
                 elements.append(("kv", ("义务溯源：", f.source_citation)))
             if f.quoted_text:
-                elements.append(("kv", ("合同原文摘录：", restore_text(f.quoted_text, mapping))))
-            elements.append(("kv", ("合规风险分析：", restore_text(f.analysis, mapping))))
-            elements.append(("kv", ("建议修改方案：", restore_text(f.suggestion, mapping))))
+                elements.append(("kv", ("合同原文摘录：", _format_finding_text(f.quoted_text, mapping, tag_to_section, is_quote=True))))
+            elements.append(("kv", ("合规风险分析：", _format_finding_text(f.analysis, mapping, tag_to_section))))
+            elements.append(("kv", ("建议修改方案：", _format_finding_text(f.suggestion, mapping, tag_to_section))))
             if f.verifier_notes:
-                elements.append(("kv", (f"二次复核意见（{f.verifier_verdict}）：", restore_text(f.verifier_notes, mapping))))
+                elements.append(("kv", (f"二次复核意见（{f.verifier_verdict}）：", _format_finding_text(f.verifier_notes, mapping, tag_to_section))))
 
     elements.append(("h1", "三、已核查合规项清单"))
     compliant_items = [
@@ -187,7 +538,7 @@ def export_summary_report_docx(
                     f.rule_title,
                     f.owner_department or "-",
                     f"{int(round(f.confidence_score * 100))}%",
-                    restore_text(f.analysis, mapping),
+                    _format_finding_text(f.analysis, mapping, tag_to_section),
                 ]
             )
         elements.append(("table", rows))
@@ -199,8 +550,10 @@ def export_findings_csv(
     task: AuditTask,
     findings: List[AuditFinding],
     mapping: Dict[str, str],
+    blocks: Optional[List[DocumentBlock]] = None,
 ) -> bytes:
     """Exports findings as UTF-8 BOM CSV (opens cleanly in Microsoft Excel without garbled Chinese)."""
+    tag_to_section = build_block_tag_section_map(blocks)
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -252,11 +605,11 @@ def export_findings_csv(
                 _SEV_LABEL.get(f.severity, f.severity),
                 int(round(f.confidence_score * 100)),
                 tags,
-                restore_text(f.quoted_text, mapping),
-                restore_text(f.analysis, mapping),
-                restore_text(f.suggestion, mapping),
+                _format_finding_text(f.quoted_text, mapping, tag_to_section, is_quote=True),
+                _format_finding_text(f.analysis, mapping, tag_to_section),
+                _format_finding_text(f.suggestion, mapping, tag_to_section),
                 f.verifier_verdict,
-                restore_text(f.verifier_notes, mapping),
+                _format_finding_text(f.verifier_notes, mapping, tag_to_section),
                 f.human_review_status,
                 f.human_notes or "",
             ]
@@ -268,11 +621,13 @@ def export_printable_html_report(
     task: AuditTask,
     findings: List[AuditFinding],
     mapping: Dict[str, str],
+    blocks: Optional[List[DocumentBlock]] = None,
 ) -> str:
     """
     Generates an executive A4-formatted HTML Compliance Report with @media print CSS
     and one-click Save-as-PDF button (crisp native CJK typography, zero server font issues).
     """
+    tag_to_section = build_block_tag_section_map(blocks)
     esc = html.escape
     counts = {"COMPLIANT": 0, "NON_COMPLIANT": 0, "MISSING": 0, "UNCERTAIN": 0}
     high_risk = 0
@@ -315,10 +670,10 @@ def export_printable_html_report(
         )
         quote_html = ""
         if f.quoted_text:
-            quote_html = f'<div class="field"><span class="label">原文摘录：</span><span class="quote">{esc(restore_text(f.quoted_text, mapping))}</span></div>'
+            quote_html = f'<div class="field"><span class="label">原文摘录：</span><span class="quote">{esc(_format_finding_text(f.quoted_text, mapping, tag_to_section, is_quote=True))}</span></div>'
         verifier_html = ""
         if f.verifier_notes:
-            verifier_html = f'<div class="field verifier"><span class="label">二次复核（{esc(f.verifier_verdict)}）：</span>{esc(restore_text(f.verifier_notes, mapping))}</div>'
+            verifier_html = f'<div class="field verifier"><span class="label">二次复核（{esc(f.verifier_verdict)}）：</span>{esc(_format_finding_text(f.verifier_notes, mapping, tag_to_section))}</div>'
 
         dept_badge = (
             f'<span class="badge" style="background:#e0e7ff;color:#3730a3;">归口：{esc(f.owner_department)}</span>'
@@ -346,8 +701,8 @@ def export_printable_html_report(
               <div class="tags">置信度依据：{esc(tags or '多维综合评定')}</div>
               {source_html}
               {quote_html}
-              <div class="field"><span class="label">风险分析：</span>{esc(restore_text(f.analysis, mapping))}</div>
-              <div class="field suggestion"><span class="label">修改建议：</span>{esc(restore_text(f.suggestion, mapping))}</div>
+              <div class="field"><span class="label">风险分析：</span>{esc(_format_finding_text(f.analysis, mapping, tag_to_section))}</div>
+              <div class="field suggestion"><span class="label">修改建议：</span>{esc(_format_finding_text(f.suggestion, mapping, tag_to_section))}</div>
               {verifier_html}
             </div>
             """
@@ -356,7 +711,7 @@ def export_printable_html_report(
     compliant_rows = "".join(
         f"<tr><td>{esc(f.rule_code)}</td><td>{esc(f.rule_title)}</td>"
         f"<td>{int(round(f.confidence_score * 100))}%</td>"
-        f"<td>{esc(restore_text(f.analysis, mapping))}</td></tr>"
+        f"<td>{esc(_format_finding_text(f.analysis, mapping, tag_to_section))}</td></tr>"
         for f in compliant_items
     )
 

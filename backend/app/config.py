@@ -24,9 +24,9 @@ class Settings(BaseSettings):
     # OpenAI-compatible External LLM defaults
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
-    llm_main_model: str = "deepseek-chat"
-    llm_verifier_model: str = "deepseek-chat"
-    llm_fast_model: str = "deepseek-chat"
+    llm_main_model: str = "deepseek-flash"
+    llm_verifier_model: str = "deepseek-v4-pro"
+    llm_fast_model: str = "deepseek-flash"
     llm_timeout_seconds: int = 60
     llm_max_concurrency: int = 4
 
@@ -36,7 +36,6 @@ class Settings(BaseSettings):
         p.mkdir(parents=True, exist_ok=True)
         (p / "uploads").mkdir(parents=True, exist_ok=True)
         (p / "exports").mkdir(parents=True, exist_ok=True)
-        (p / "sample_docs").mkdir(parents=True, exist_ok=True)
         return p
 
 

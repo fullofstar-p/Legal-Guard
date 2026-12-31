@@ -16,16 +16,10 @@ class EntityItem(BaseModel):
 class UpdateEntitiesRequest(BaseModel):
     entities: List[EntityItem] = Field(default_factory=list)
     add_term: Optional[str] = None
+    add_placeholder: Optional[str] = None
     add_entity_type: str = "CUSTOM"
     add_to_global_dict: bool = False
     whitelist_term: Optional[str] = None
-
-
-class FromSampleRequest(BaseModel):
-    sample_key: str  # "purchase_contract" | "tech_proposal"
-    rule_set_id: Optional[str] = None
-    rule_set_ids: Optional[List[str]] = None
-    amount_strategy: str = "RANGE"
 
 
 class FindingReviewUpdate(BaseModel):
@@ -35,12 +29,35 @@ class FindingReviewUpdate(BaseModel):
     save_as_exception: bool = False
 
 
+class DocTypeCreate(BaseModel):
+    code: str
+    name: str
+    description: str = ""
+    sort_order: int = 0
+
+
+class DocTypeUpdate(BaseModel):
+    code: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
 class RuleSetCreate(BaseModel):
     name: str
     description: str = ""
     doc_type: str = "PURCHASE"
     party_stance: str = "PARTY_A"
     version: str = "v1.0"
+
+
+class RuleSetUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    doc_type: Optional[str] = None
+    party_stance: Optional[str] = None
+    version: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class RuleCreate(BaseModel):

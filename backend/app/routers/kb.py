@@ -4,6 +4,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 from typing import Optional
 from urllib.parse import quote
@@ -19,7 +20,9 @@ from app.config import settings
 from app.database import get_db
 from app.pagination import paginate_query
 from app.models import (
+    AuditTask,
     ComplianceRule,
+    DocumentType,
     KBChunk,
     KBDocument,
     RuleFeedbackExample,
@@ -29,21 +32,152 @@ from app.models import (
 from app.schemas import (
     BatchDeleteRequest,
     BatchPublishRulesRequest,
+    DocTypeCreate,
+    DocTypeUpdate,
     ExtractRulesRequest,
     KBChunkUpdate,
     KBSearchRequest,
     RuleCreate,
     RuleSetCreate,
+    RuleSetUpdate,
     RuleUpdate,
     XlsxImportCommitRequest,
 )
 from app.services.embedding_client import embed_single, embed_texts, load_embedding_config
 from app.services.parser import parse_document
-from app.services.retriever import hybrid_rank, tokenize_zh
+from app.services.retriever import extract_key_terms, hybrid_rank
 from app.services.rule_extractor import extract_rules_from_kb_document
 from app.services.xlsx_xml import normalize_severity, parse_xlsx_workbook
 
 router = APIRouter(prefix="/api/kb", tags=["Knowledge Base & Rules"])
+
+
+def _serialize_doc_type(db: Session, dt: DocumentType) -> dict:
+    rs_count = db.query(RuleSet).filter(RuleSet.doc_type == dt.code).count()
+    task_count = db.query(AuditTask).filter(AuditTask.doc_type == dt.code).count()
+    return {
+        "id": dt.id,
+        "code": dt.code,
+        "name": dt.name,
+        "description": dt.description or "",
+        "sort_order": dt.sort_order or 0,
+        "is_system": bool(dt.is_system),
+        "rule_set_count": rs_count,
+        "task_count": task_count,
+        "created_at": dt.created_at.isoformat() if dt.created_at else None,
+    }
+
+
+@router.get("/doc-types")
+def list_doc_types(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(DocumentType)
+        .order_by(DocumentType.sort_order.asc(), DocumentType.created_at.asc())
+        .all()
+    )
+    return [_serialize_doc_type(db, dt) for dt in rows]
+
+
+@router.post("/doc-types")
+def create_doc_type(
+    body: DocTypeCreate,
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    code = re.sub(r"[^A-Za-z0-9_-]", "_", (body.code or "").strip()).upper()
+    name = (body.name or "").strip()
+    if not code or len(code) < 2 or not name:
+        raise HTTPException(status_code=400, detail="类型编码（至少2位英文/数字）与类型名称不能为空")
+    if db.query(DocumentType).filter(DocumentType.code == code).first():
+        raise HTTPException(status_code=400, detail=f"文档类型编码 {code} 已存在")
+    if db.query(DocumentType).filter(DocumentType.name == name).first():
+        raise HTTPException(status_code=400, detail=f"文档类型名称「{name}」已存在")
+
+    dt = DocumentType(
+        code=code,
+        name=name,
+        description=(body.description or "").strip(),
+        sort_order=int(body.sort_order or 0),
+        is_system=False,
+    )
+    db.add(dt)
+    db.commit()
+    db.refresh(dt)
+    return _serialize_doc_type(db, dt)
+
+
+@router.put("/doc-types/{doc_type_id}")
+def update_doc_type(
+    doc_type_id: str,
+    body: DocTypeUpdate,
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    dt = db.get(DocumentType, doc_type_id)
+    if not dt:
+        raise HTTPException(status_code=404, detail="文档类型不存在")
+
+    old_code = dt.code
+    if body.code is not None and body.code.strip():
+        new_code = re.sub(r"[^A-Za-z0-9_-]", "_", body.code.strip()).upper()
+        if len(new_code) < 2:
+            raise HTTPException(status_code=400, detail="类型编码至少需要 2 位英文或数字")
+        if new_code != old_code:
+            if db.query(DocumentType).filter(DocumentType.code == new_code).first():
+                raise HTTPException(status_code=400, detail=f"文档类型编码 {new_code} 已被占用")
+            dt.code = new_code
+            # Cascade code rename cleanly to RuleSets and AuditTasks
+            db.query(RuleSet).filter(RuleSet.doc_type == old_code).update(
+                {RuleSet.doc_type: new_code}, synchronize_session=False
+            )
+            db.query(AuditTask).filter(AuditTask.doc_type == old_code).update(
+                {AuditTask.doc_type: new_code}, synchronize_session=False
+            )
+
+    if body.name is not None and body.name.strip():
+        new_name = body.name.strip()
+        if new_name != dt.name:
+            if db.query(DocumentType).filter(DocumentType.name == new_name).first():
+                raise HTTPException(status_code=400, detail=f"文档类型名称「{new_name}」已存在")
+            dt.name = new_name
+
+    if body.description is not None:
+        dt.description = body.description.strip()
+    if body.sort_order is not None:
+        dt.sort_order = int(body.sort_order)
+
+    db.commit()
+    db.refresh(dt)
+    return _serialize_doc_type(db, dt)
+
+
+@router.delete("/doc-types/{doc_type_id}")
+def delete_doc_type(
+    doc_type_id: str,
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    dt = db.get(DocumentType, doc_type_id)
+    if not dt:
+        raise HTTPException(status_code=404, detail="文档类型不存在")
+    rs_cnt = db.query(RuleSet).filter(RuleSet.doc_type == dt.code).count()
+    if rs_cnt > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该文档类型正被 {rs_cnt} 个审查清单使用，请先修改或删除对应审查清单后再删除",
+        )
+    task_cnt = db.query(AuditTask).filter(AuditTask.doc_type == dt.code).count()
+    if task_cnt > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该文档类型正被 {task_cnt} 个历史审查任务引用，无法直接删除",
+        )
+    db.delete(dt)
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/rule-sets")
@@ -95,6 +229,65 @@ def create_rule_set(
     db.commit()
     db.refresh(rs)
     return {"id": rs.id, "name": rs.name}
+
+
+@router.put("/rule-sets/{rule_set_id}")
+def update_rule_set(
+    rule_set_id: str,
+    body: RuleSetUpdate,
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    rs = db.get(RuleSet, rule_set_id)
+    if not rs:
+        raise HTTPException(status_code=404, detail="审查清单不存在")
+    data = body.model_dump(exclude_unset=True)
+    if "name" in data and data["name"] is not None:
+        cleaned = data["name"].strip()
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="审查清单名称不能为空")
+        rs.name = cleaned
+    if "description" in data and data["description"] is not None:
+        rs.description = data["description"].strip()
+    if "doc_type" in data and data["doc_type"] is not None:
+        rs.doc_type = data["doc_type"].strip()
+    if "party_stance" in data and data["party_stance"] is not None:
+        rs.party_stance = data["party_stance"].strip()
+    if "version" in data and data["version"] is not None:
+        rs.version = data["version"].strip() or rs.version
+    if "is_active" in data and data["is_active"] is not None:
+        rs.is_active = bool(data["is_active"])
+    db.commit()
+    db.refresh(rs)
+    return {
+        "id": rs.id,
+        "name": rs.name,
+        "description": rs.description,
+        "doc_type": rs.doc_type,
+        "party_stance": rs.party_stance,
+        "version": rs.version,
+        "is_active": rs.is_active,
+    }
+
+
+@router.delete("/rule-sets/{rule_set_id}")
+def delete_rule_set(
+    rule_set_id: str,
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    rs = db.get(RuleSet, rule_set_id)
+    if not rs:
+        raise HTTPException(status_code=404, detail="审查清单不存在")
+    ref_count = db.query(AuditTask).filter(AuditTask.rule_set_id == rs.id).count()
+    if ref_count > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该审查清单已被 {ref_count} 个历史审查任务引用，无法直接删除；请先删除相关审查任务或将该清单停用",
+        )
+    db.delete(rs)
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/rule-sets/{rule_set_id}/rules")
@@ -157,6 +350,7 @@ def create_rule(
         raise HTTPException(status_code=404, detail="规则集不存在")
 
     rule_text = f"{body.title} {body.category} {body.standard_desc} {body.redline_desc} {body.legal_source}"
+    kws = body.keywords if body.keywords else extract_key_terms(rule_text, top_k=8)
     rule = ComplianceRule(
         rule_set_id=rule_set_id,
         rule_code=body.rule_code,
@@ -169,7 +363,7 @@ def create_rule(
         legal_source=body.legal_source,
         source_type=body.source_type,
         owner_department=body.owner_department,
-        keywords_json=json.dumps(body.keywords, ensure_ascii=False),
+        keywords_json=json.dumps(kws, ensure_ascii=False),
         threshold_config_json=json.dumps(body.threshold_config, ensure_ascii=False),
         embedding_json=json.dumps(embed_single(rule_text, db=db)),
         status=body.status,
@@ -304,9 +498,8 @@ def get_kb_chunk_detail(
         emb = []
     emb_norm = round(math.sqrt(sum(float(v) * float(v) for v in emb)), 4) if emb else 0.0
 
-    # Top indexed multi-char tokens for transparent BM25 inspection
-    tokens = [t for t in tokenize_zh(f"{chunk.section_title} {chunk.content}") if len(t) >= 2]
-    top_tokens = [tok for tok, _ in Counter(tokens).most_common(12)]
+    # Top indexed domain key terms for transparent BM25 inspection (jieba exact segmentation)
+    top_tokens = extract_key_terms(f"{chunk.section_title} {chunk.content}", top_k=12)
 
     # Linked ComplianceRules referencing this chunk
     linked_rules = []
@@ -645,10 +838,10 @@ async def upload_kb_document(
 ):
     orig_name = file.filename or "policy.docx"
     ext = Path(orig_name).suffix.lower()
-    if ext not in {".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md"}:
+    if ext not in {".doc", ".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md"}:
         raise HTTPException(
             status_code=400,
-            detail=f"暂不支持 {ext} 格式（支持 .docx / .pptx / .xlsx / .pdf / .txt / .md）",
+            detail=f"暂不支持 {ext} 格式（支持 .doc / .docx / .pptx / .xlsx / .pdf / .txt / .md）",
         )
 
     dest = settings.data_path / "uploads" / f"kb_{uuid.uuid4()}{ext}"
@@ -874,8 +1067,7 @@ def commit_xlsx_compliance_library(
             else:
                 ctype = "SEMANTIC_RISK"
 
-            toks = [t for t in tokenize_zh(combined_for_kw) if len(t) >= 2 and not t.isdigit()]
-            kws = [tok for tok, _ in Counter(toks).most_common(8)]
+            kws = extract_key_terms(combined_for_kw, top_k=8)
 
             chunk_id = None
             if kb_doc is not None:
@@ -969,6 +1161,10 @@ def reindex_all_embeddings(
         r_vecs = embed_texts(r_texts, emb_cfg)
         for r, vec in zip(rules, r_vecs):
             r.embedding_json = json.dumps(vec)
+            r.keywords_json = json.dumps(
+                extract_key_terms(f"{r.category} {r.title} {r.standard_desc} {r.redline_desc}", top_k=8),
+                ensure_ascii=False,
+            )
 
     db.commit()
     dim = len(json.loads(chunks[0].embedding_json)) if chunks else (len(json.loads(rules[0].embedding_json)) if rules else 0)
@@ -976,9 +1172,30 @@ def reindex_all_embeddings(
         "reindexed_chunks": len(chunks),
         "reindexed_rules": len(rules),
         "provider": emb_cfg.provider,
-        "model": emb_cfg.model if emb_cfg.provider != "LOCAL_HASH" else "local-bigram-hash-128d",
+        "model": emb_cfg.model if emb_cfg.provider != "LOCAL_HASH" else "local-jieba-hash-128d",
         "dim": dim,
     }
+
+
+@router.post("/rules/refresh-keywords")
+def refresh_rule_keywords(
+    rule_set_id: str = Query(""),
+    _user: User = Depends(require_permission("kb:write")),
+    db: Session = Depends(get_db),
+):
+    """Re-extracts clean domain keywords for existing ComplianceRules using jieba POS segmentation."""
+    q = db.query(ComplianceRule)
+    if rule_set_id.strip():
+        q = q.filter(ComplianceRule.rule_set_id == rule_set_id.strip())
+    rules = q.all()
+    for r in rules:
+        kws = extract_key_terms(
+            f"{r.category} {r.title} {r.standard_desc} {r.redline_desc}",
+            top_k=8,
+        )
+        r.keywords_json = json.dumps(kws, ensure_ascii=False)
+    db.commit()
+    return {"updated_count": len(rules)}
 
 
 @router.post("/search")

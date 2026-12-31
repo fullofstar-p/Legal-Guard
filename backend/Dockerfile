@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements-docker.txt
 
 COPY app ./app
 
-RUN mkdir -p /app/data/uploads /app/data/exports /app/data/sample_docs
+RUN mkdir -p /app/data/uploads /app/data/exports
 
 EXPOSE 8000
 

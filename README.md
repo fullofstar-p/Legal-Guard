@@ -11,7 +11,7 @@
 ## 核心功能特性
 
 ### 1. 全格式本地文档解析与多 Sheet Excel 合规库原生导入
-- **多格式解析**：原生支持 `.docx`、`.pptx`（幻灯片标题、正文、原生表格与备注）、`.xlsx`（多工作表合并单元格自动展开）、`.pdf`、`.txt` / `.md`，全部采用纯 Python OpenXML 实现（零 `lxml` C 编译依赖，完美兼容 Python 3.11–3.15）。
+- **多格式解析**：原生支持 `.doc`（Word 97–2003 OLE2 二进制、RTF、WordML 及 OA 导出 HTML/MHTML 兼容格式）、`.docx`、`.pptx`（幻灯片标题、正文、原生表格与备注）、`.xlsx`（多工作表合并单元格自动展开）、`.pdf`、`.txt` / `.md`，全部采用纯 Python 实现（零 `lxml` / LibreOffice / Office 外部依赖，完美兼容 Python 3.11–3.15）。
 - **企业级多 Sheet Excel 合规库导入向导**：
   - 专为 GB/T 35770 / ISO 37301 企业合规义务库设计，原生适配 `序号 | 风险编号 | 业务领域 | 业务类别 | 合规义务 | 合规风险 | 风险等级 | 义务溯源 | 溯源类型 | 归口部门` 10 列格式，自动识别表头并向下补齐纵向合并单元格；
   - 支持勾选任意工作表（如 14 个业务领域 Sheet），逐表预览前 3 行数据与字段映射，一键按 **「每 Sheet 建独立业务领域规则集」** 或合并导入，并同步写入本地 RAG 向量库；
@@ -34,7 +34,7 @@
 - **多维可解释置信度 + 防幻觉熔断 + 独立 Verifier 复核**：
   - 四态结论（`合规` / `不合规` / `条款缺失` / `存疑待核`）× 三级风险（`高` / `中` / `低`）；
   - 四维加权置信度：`原文锚定校验 (35%) + 规则客观度 (20%) + Verifier 复核一致 (30%) + 推理清晰度 (15%)`，引文定位失败自动触发防幻觉熔断（≤ 45% 降级为存疑）；
-  - 内置免费/离线模型一键预设：**智谱 `glm-4-flash`（官方免费 128K）**、**硅基流动免费 7B**、**本地 Ollama `qwen2.5:7b`（纯内网离线）**、DeepSeek、通义千问。
+  - 内置免费/离线模型一键预设：**智谱 `glm-4.7-flash`（官方免费）**、**硅基流动免费 7B**、**本地 Ollama `qwen3:8b`（纯内网离线）**、**DeepSeek V4（`deepseek-flash` / `deepseek-v4-pro`）**、**通义千问（`qwen4-max` / `qwen3.7-plus` / `qwen3.8-flash`）**。
 
 ### 5. 双栏原文联动审阅台 & 多格式交付
 - **高对比高亮与精确双向定位**：左侧展示本地还原后的原文，支持焦点脉冲高亮、句内 `<mark>` 精确划亮、原文搜索与「上一处/下一处」步进跳转；右侧支持筛选、采纳、一键采纳全部高置信建议、改判合规、标误报并沉淀为规则例外案例（Few-shot）。
@@ -76,7 +76,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
 ```
-首次启动会自动初始化 SQLite 数据库、默认角色与部门、示例规则集与政策知识库，并在 `backend/data/sample_docs/` 生成 3 份真实测试样本（`.docx` 采购合同、`.docx` 技术方案、`.pptx` 招投标演示方案）。
+首次启动会自动初始化 SQLite 数据库、默认角色与部门、示例规则集与政策知识库。
 
 2. **启动前端（React + TypeScript + Vite）**：
 ```powershell
@@ -95,8 +95,8 @@ npm run dev
 | 业务经办人 (`BUSINESS`) | `business` | `Biz@123` | 仅本人数据 · 上传脱敏并审查导出本人合同，只读浏览知识库 |
 
 ### 推荐模型与纯离线向量组合
-- **高安全纯离线（0 成本 · 数据 100% 不出内网）**：本机安装 Ollama 后执行 `ollama pull bge-m3` 与 `ollama pull qwen2.5:7b`，进入 **「模型与向量网关」** 套用本地 Ollama 预设即可。
-- **高准确率混合安全（免费/低成本）**：向量引擎使用本地离线 **Ollama `bge-m3`**（确保企业合规库不出内网），大模型接入 **智谱 `glm-4-flash`（官方免费 128K）** 或 **DeepSeek-V3**（仅脱敏放行后的待审文本出境，完整留痕可审计）。
+- **高安全纯离线（0 成本 · 数据 100% 不出内网）**：本机安装 Ollama 后执行 `ollama pull bge-m3` 与 `ollama pull qwen3:8b`，进入 **「模型与向量网关」** 套用本地 Ollama 预设即可。
+- **高准确率混合安全（免费/低成本）**：向量引擎使用本地离线 **Ollama `bge-m3`**（确保企业合规库不出内网），大模型接入 **智谱 `glm-4.7-flash`（官方免费）** 或 **DeepSeek V4（`deepseek-flash` / `deepseek-v4-pro`）**（仅脱敏放行后的待审文本出境，完整留痕可审计）。
 
 ---
 
@@ -125,14 +125,15 @@ contract-audit-rag/
 │   │   ├── models.py              # ORM 数据模型（Role/Department/User/SecurityAuditLog/Task/KB 等）
 │   │   ├── auth.py                # JWT 验签、动态权限目录、数据范围隔离与防 IDOR 校验
 │   │   ├── security.py            # PBKDF2 密码哈希、HS256 JWT、AES/HMAC 脱敏映射加密
-│   │   ├── seed.py                # 初始化系统角色/部门/账号、规则集、政策库与 3 份样本
+│   │   ├── seed.py                # 初始化系统角色/部门/账号、文档类型、规则集与政策库
 │   │   ├── routers/
 │   │   │   ├── auth.py            # 登录、登出、当前身份与自助改密接口
 │   │   │   ├── tasks.py           # 上传解析、脱敏网关、多规则集并发审查、双栏审阅与 4 种导出
 │   │   │   ├── kb.py              # 规则集/规则 CRUD、多 Sheet Excel/CSV 导入、向量重建、AI 提炼
 │   │   │   └── governance.py      # 角色/部门/成员 CRUD、出境与安全审计、模型/向量配置与清理
 │   │   └── services/
-│   │       ├── parser.py          # 统一多格式文档解析（DOCX/PPTX/XLSX/PDF/TXT）
+│   │       ├── parser.py          # 统一多格式文档解析（DOC/DOCX/PPTX/XLSX/PDF/TXT）
+│   │       ├── doc_legacy.py      # 纯 Python .doc 解析（OLE2 MS-CFB/MS-DOC、RTF、WordML、HTML/MHTML）
 │   │       ├── docx_xml.py        # 纯 Python OpenXML Word 读写与原生批注回写
 │   │       ├── pptx_xml.py        # 纯 Python OpenXML PPTX 幻灯片/表格/备注解析
 │   │       ├── xlsx_xml.py        # 纯 Python OpenXML 多 Sheet Excel 合规库解析与合并单元格展开
@@ -146,7 +147,7 @@ contract-audit-rag/
 │   │       ├── rule_extractor.py  # 制度文档一键 AI 提炼 Checklist 规则草稿
 │   │       ├── report_exporter.py # 原生批注 Word / 汇总 Word / PDF 打印版 / Excel CSV 导出
 │   │       └── scheduler.py       # 过期原件与加密映射表后台定时销毁协程
-│   ├── tests/test_pipeline.py     # 端到端隔离自动化测试套件（10 组全链路与安全用例）
+│   ├── tests/test_pipeline.py     # 端到端隔离自动化测试套件（11 组全链路与安全用例）
 │   ├── requirements.txt           # 本地轻量纯 Python 依赖
 │   ├── requirements-docker.txt    # 生产 Docker 扩展依赖（pgvector / RapidOCR / FastEmbed）
 │   └── Dockerfile

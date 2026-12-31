@@ -84,6 +84,18 @@ class SecurityAuditLog(Base):
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
+class DocumentType(Base):
+    __tablename__ = "document_types"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    code = Column(String(40), unique=True, nullable=False, index=True)
+    name = Column(String(80), unique=True, nullable=False)
+    description = Column(Text, default="")
+    sort_order = Column(Integer, nullable=False, default=0)
+    is_system = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
 class RuleSet(Base):
     __tablename__ = "rule_sets"
 

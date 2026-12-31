@@ -5,6 +5,7 @@ import re
 
 from pypdf import PdfReader
 
+from app.services.doc_legacy import read_doc_structure
 from app.services.docx_xml import read_docx_structure
 from app.services.ocr_engine import ocr_pdf_page
 from app.services.pptx_xml import read_pptx_structure
@@ -54,7 +55,29 @@ def parse_docx(file_path: Path) -> ParseResult:
 
     for kind, xml_xpath, style_name, text in items:
         page_num = max(1, (approx_chars // 1200) + 1)
-        if kind == "p":
+        if kind == "hdr":
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="header",
+                    section_path="文档页眉",
+                    page_num=1,
+                    xml_xpath=xml_xpath,
+                    raw_text=text,
+                )
+            )
+        elif kind == "ftr":
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="footer",
+                    section_path="文档页脚",
+                    page_num=page_num,
+                    xml_xpath=xml_xpath,
+                    raw_text=text,
+                )
+            )
+        elif kind == "p":
             is_heading = _looks_like_heading(text, style_name)
             if is_heading:
                 current_section = text[:80]
@@ -79,7 +102,8 @@ def parse_docx(file_path: Path) -> ParseResult:
                     raw_text=text,
                 )
             )
-        approx_chars += len(text)
+        if kind not in ("hdr", "ftr"):
+            approx_chars += len(text)
         order += 1
 
     return ParseResult(blocks=blocks, has_tracked_changes=has_tracked)
@@ -226,8 +250,73 @@ def parse_xlsx_as_blocks(file_path: Path) -> ParseResult:
     return ParseResult(blocks=blocks, has_tracked_changes=False)
 
 
+def parse_doc(file_path: Path) -> ParseResult:
+    items, has_tracked = read_doc_structure(file_path)
+    blocks: List[ParsedBlock] = []
+    current_section = "文档开头"
+    order = 0
+    approx_chars = 0
+
+    for kind, xml_xpath, style_name, text in items:
+        page_num = max(1, (approx_chars // 1200) + 1)
+        if kind == "hdr":
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="header",
+                    section_path="文档页眉",
+                    page_num=1,
+                    xml_xpath=xml_xpath,
+                    raw_text=text,
+                )
+            )
+        elif kind == "ftr":
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="footer",
+                    section_path="文档页脚",
+                    page_num=page_num,
+                    xml_xpath=xml_xpath,
+                    raw_text=text,
+                )
+            )
+        elif kind == "p":
+            is_heading = _looks_like_heading(text, style_name)
+            if is_heading:
+                current_section = text[:80]
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="heading" if is_heading else "paragraph",
+                    section_path=current_section,
+                    page_num=page_num,
+                    xml_xpath=xml_xpath,
+                    raw_text=text,
+                )
+            )
+        else:
+            blocks.append(
+                ParsedBlock(
+                    order_index=order,
+                    block_type="table",
+                    section_path=current_section,
+                    page_num=page_num,
+                    xml_xpath=xml_xpath,
+                    raw_text=text,
+                )
+            )
+        if kind not in ("hdr", "ftr"):
+            approx_chars += len(text)
+        order += 1
+
+    return ParseResult(blocks=blocks, has_tracked_changes=has_tracked)
+
+
 def parse_document(file_path: Path) -> ParseResult:
     ext = file_path.suffix.lower()
+    if ext == ".doc":
+        return parse_doc(file_path)
     if ext == ".docx":
         return parse_docx(file_path)
     if ext == ".pptx":
@@ -238,4 +327,4 @@ def parse_document(file_path: Path) -> ParseResult:
         return parse_pdf(file_path)
     if ext in {".txt", ".md"}:
         return parse_text(file_path)
-    raise ValueError(f"暂不支持的文件格式: {ext}（支持 .docx / .pptx / .xlsx / .pdf / .txt / .md）")
+    raise ValueError(f"暂不支持的文件格式: {ext}（支持 .doc / .docx / .pptx / .xlsx / .pdf / .txt / .md）")

@@ -21,6 +21,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Tags,
   Trash2,
   Wand2,
   X,
@@ -30,6 +31,7 @@ import { useFeedback } from '../components/FeedbackProvider';
 import { Pagination } from '../components/Pagination';
 import type {
   ComplianceRule,
+  DocTypeItem,
   KBChunkDetail,
   KBDocumentItem,
   RuleSet,
@@ -39,6 +41,7 @@ import type {
 
 interface KnowledgeBasePageProps {
   ruleSets: RuleSet[];
+  docTypes: DocTypeItem[];
   currentUser: UserInfo | null;
   onRuleSetsChanged: () => void;
 }
@@ -57,9 +60,12 @@ const SEV_BADGE: Record<string, string> = {
 
 export function KnowledgeBasePage({
   ruleSets,
+  docTypes,
   currentUser,
   onRuleSetsChanged,
 }: KnowledgeBasePageProps) {
+  const docTypeLabel = (code: string) =>
+    docTypes.find((d) => d.code === code)?.name || code;
   const { notify, confirm } = useFeedback();
   const [tab, setTab] = useState<'checklist' | 'rag' | 'exceptions'>('checklist');
   const [selectedSetId, setSelectedSetId] = useState<string>('');
@@ -161,14 +167,27 @@ export function KnowledgeBasePage({
   const [xlsxCommitting, setXlsxCommitting] = useState<boolean>(false);
   const [reindexingKB, setReindexingKB] = useState<boolean>(false);
 
-  // Create Rule Set Modal
+  // Create / Edit Rule Set Modal
   const [showRuleSetModal, setShowRuleSetModal] = useState(false);
+  const [editingRuleSetId, setEditingRuleSetId] = useState<string | null>(null);
   const [ruleSetForm, setRuleSetForm] = useState({
     name: '',
     description: '',
     doc_type: 'PURCHASE',
     party_stance: 'PARTY_A',
     version: 'v1.0',
+    is_active: true,
+  });
+
+  // Document Types CRUD Modal state
+  const [showDocTypeModal, setShowDocTypeModal] = useState(false);
+  const [editingDocTypeId, setEditingDocTypeId] = useState<string | null>(null);
+  const [docTypeKeyword, setDocTypeKeyword] = useState('');
+  const [docTypeForm, setDocTypeForm] = useState({
+    code: '',
+    name: '',
+    description: '',
+    sort_order: 0,
   });
 
   // Extract Rules from Policy Doc Modal
@@ -420,32 +439,181 @@ export function KnowledgeBasePage({
     }
   };
 
-  const handleCreateRuleSet = async () => {
-    if (!ruleSetForm.name.trim()) {
-      notify('warning', '请填写规则集名称');
+  const openCreateRuleSetModal = () => {
+    setEditingRuleSetId(null);
+    setRuleSetForm({
+      name: '',
+      description: '',
+      doc_type: docTypes[0]?.code || 'PURCHASE',
+      party_stance: 'PARTY_A',
+      version: 'v1.0',
+      is_active: true,
+    });
+    setShowRuleSetModal(true);
+  };
+
+  const resetDocTypeForm = () => {
+    setEditingDocTypeId(null);
+    setDocTypeForm({
+      code: '',
+      name: '',
+      description: '',
+      sort_order: docTypes.length + 1,
+    });
+  };
+
+  const handleSubmitDocType = async () => {
+    if (!docTypeForm.code.trim() || !docTypeForm.name.trim()) {
+      notify('warning', '请填写文档类型编码与显示名称');
       return;
     }
     try {
-      const created = await api.createRuleSet(ruleSetForm);
-      setShowRuleSetModal(false);
-      setRuleSetForm({
-        name: '',
-        description: '',
-        doc_type: 'PURCHASE',
-        party_stance: 'PARTY_A',
-        version: 'v1.0',
-      });
+      if (editingDocTypeId) {
+        await api.updateDocType(editingDocTypeId, {
+          code: docTypeForm.code.trim(),
+          name: docTypeForm.name.trim(),
+          description: docTypeForm.description.trim(),
+          sort_order: Number(docTypeForm.sort_order) || 0,
+        });
+        notify('success', `文档类型「${docTypeForm.name.trim()}」已更新`);
+      } else {
+        await api.createDocType({
+          code: docTypeForm.code.trim(),
+          name: docTypeForm.name.trim(),
+          description: docTypeForm.description.trim(),
+          sort_order: Number(docTypeForm.sort_order) || 0,
+        });
+        notify('success', `文档类型「${docTypeForm.name.trim()}」已新增`);
+      }
+      resetDocTypeForm();
       onRuleSetsChanged();
-      setSelectedSetId(created.id);
-      setRulePage(1);
-      notify('success', '新规则集创建成功', `已切换到「${created.name}」`);
     } catch (err) {
-      notify('error', '创建规则集失败', err instanceof Error ? err.message : undefined);
+      notify(
+        'error',
+        editingDocTypeId ? '更新文档类型失败' : '新增文档类型失败',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
+  const handleDeleteDocType = async (dt: DocTypeItem) => {
+    const ok = await confirm({
+      title: `确认删除文档类型「${dt.name} (${dt.code})」？`,
+      description: '仅未关联审查清单与历史审查任务的文档类型可直接删除，此操作不可恢复。',
+      confirmText: '确认删除',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteDocType(dt.id);
+      if (editingDocTypeId === dt.id) resetDocTypeForm();
+      onRuleSetsChanged();
+      notify('success', `已删除文档类型「${dt.name}」`);
+    } catch (err) {
+      notify('error', '删除文档类型失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const openEditRuleSetModal = (rs: RuleSet) => {
+    setEditingRuleSetId(rs.id);
+    setRuleSetForm({
+      name: rs.name,
+      description: rs.description || '',
+      doc_type: rs.doc_type,
+      party_stance: rs.party_stance,
+      version: rs.version || 'v1.0',
+      is_active: rs.is_active,
+    });
+    setShowRuleSetModal(true);
+  };
+
+  const handleSubmitRuleSet = async () => {
+    if (!ruleSetForm.name.trim()) {
+      notify('warning', '请填写审查清单名称');
+      return;
+    }
+    try {
+      if (editingRuleSetId) {
+        const updated = await api.updateRuleSet(editingRuleSetId, ruleSetForm);
+        setShowRuleSetModal(false);
+        setEditingRuleSetId(null);
+        onRuleSetsChanged();
+        notify('success', '审查清单已更新', `「${updated.name}」修改已保存`);
+      } else {
+        const created = await api.createRuleSet(ruleSetForm);
+        setShowRuleSetModal(false);
+        onRuleSetsChanged();
+        setSelectedSetId(created.id);
+        setRulePage(1);
+        notify('success', '新审查清单创建成功', `已切换到「${created.name}」`);
+      }
+    } catch (err) {
+      notify(
+        'error',
+        editingRuleSetId ? '更新审查清单失败' : '创建审查清单失败',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
+  const handleToggleRuleSetActive = async (rs: RuleSet) => {
+    const nextActive = !rs.is_active;
+    const ok = await confirm({
+      title: nextActive ? `确认启用审查清单「${rs.name}」？` : `确认停用审查清单「${rs.name}」？`,
+      description: nextActive
+        ? '启用后，该审查清单将在审查工作台恢复可选。'
+        : '停用后，新建审查任务时将不再默认展示此清单（已有历史审查记录不受影响）。',
+      confirmText: nextActive ? '确认启用' : '确认停用',
+      variant: nextActive ? 'primary' : 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.updateRuleSet(rs.id, { is_active: nextActive });
+      onRuleSetsChanged();
+      notify('success', nextActive ? `清单「${rs.name}」已启用` : `清单「${rs.name}」已停用`);
+    } catch (err) {
+      notify('error', '切换清单状态失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleDeleteRuleSet = async (rs: RuleSet) => {
+    const ok = await confirm({
+      title: `确认删除审查清单「${rs.name}」？`,
+      description: `将永久删除该审查清单及其包含的全部 ${rs.rule_count} 条结构化规则与例外案例，此操作不可恢复。`,
+      confirmText: '确认删除清单',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteRuleSet(rs.id);
+      if (selectedSetId === rs.id) {
+        const nextSet = ruleSets.find((item) => item.id !== rs.id);
+        setSelectedSetId(nextSet?.id || '');
+        setRulePage(1);
+        setSelectedRuleIds([]);
+      }
+      onRuleSetsChanged();
+      notify('success', '审查清单已删除', rs.name);
+    } catch (err) {
+      notify('error', '删除审查清单失败', err instanceof Error ? err.message : undefined);
     }
   };
 
   const handleToggleRuleStatus = async (r: ComplianceRule) => {
     const next = r.status === 'PUBLISHED' ? 'DRAFT' : 'PUBLISHED';
+    const ok = await confirm({
+      title:
+        next === 'PUBLISHED'
+          ? `确认发布启用规则「${r.rule_code} ${r.title}」？`
+          : `确认停用规则「${r.rule_code} ${r.title}」并转为草稿？`,
+      description:
+        next === 'PUBLISHED'
+          ? '发布后，该规则将立即纳入后续合同与方案的合规审查核查范围。'
+          : '转为草稿/停用后，后续合规审查将暂时跳过此条规则，可随时重新发布启用。',
+      confirmText: next === 'PUBLISHED' ? '确认发布启用' : '确认停用',
+      variant: next === 'PUBLISHED' ? 'primary' : 'danger',
+    });
+    if (!ok) return;
     try {
       await api.updateRule(r.id, { status: next });
       await loadRules();
@@ -836,34 +1004,76 @@ export function KnowledgeBasePage({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Rule Set Sidebar */}
           <div className="lg:col-span-3 space-y-2.5">
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold text-slate-500">按「文档类型 × 立场」分组</span>
+            <div className="flex items-center justify-between px-1 gap-1">
+              <span className="text-xs font-semibold text-slate-500">审查清单分组</span>
               {canEdit && (
-                <button
-                  onClick={() => setShowRuleSetModal(true)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800"
-                >
-                  <FolderPlus className="w-3.5 h-3.5" />
-                  新建清单
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      resetDocTypeForm();
+                      setDocTypeKeyword('');
+                      setShowDocTypeModal(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-blue-700"
+                    title="增删改查审查清单的文档类型"
+                  >
+                    <Tags className="w-3.5 h-3.5" />
+                    文档类型
+                  </button>
+                  <button
+                    onClick={openCreateRuleSetModal}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5" />
+                    新建清单
+                  </button>
+                </div>
               )}
             </div>
             {ruleSets.map((rs) => (
-              <button
+              <div
                 key={rs.id}
                 onClick={() => {
                   setSelectedSetId(rs.id);
                   setRulePage(1);
                   setSelectedRuleIds([]);
                 }}
-                className={`w-full text-left p-3.5 rounded-xl border transition-all ${
+                className={`w-full text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
                   selectedSetId === rs.id
                     ? 'bg-blue-50 border-blue-400 shadow-sm'
                     : 'bg-white border-slate-200 hover:border-slate-300'
-                }`}
+                } ${!rs.is_active ? 'opacity-65' : ''}`}
               >
-                <div className="font-semibold text-sm text-slate-900">{rs.name}</div>
-                <div className="flex items-center gap-2 mt-1.5 text-[11px] text-slate-500">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-semibold text-sm text-slate-900 leading-snug">{rs.name}</div>
+                  {canEdit && (
+                    <div
+                      className="flex items-center gap-0.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openEditRuleSetModal(rs)}
+                        className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-white/80"
+                        title="修改清单"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteRuleSet(rs)}
+                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-white/80"
+                        title="删除清单"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[11px] text-slate-500">
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
+                    {docTypeLabel(rs.doc_type)}
+                  </span>
                   <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono">
                     {rs.version}
                   </span>
@@ -875,8 +1085,24 @@ export function KnowledgeBasePage({
                       草稿 {rs.draft_count}
                     </span>
                   )}
+                  <button
+                    type="button"
+                    disabled={!canEdit}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleRuleSetActive(rs);
+                    }}
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border transition-colors ${
+                      rs.is_active
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                        : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+                    }`}
+                    title={canEdit ? '点击切换清单启用/停用状态' : undefined}
+                  >
+                    {rs.is_active ? '启用' : '已停用'}
+                  </button>
                 </div>
-              </button>
+              </div>
             ))}
           </div>
 
@@ -949,6 +1175,36 @@ export function KnowledgeBasePage({
                       }}
                     />
                   </label>
+                )}
+                {canEdit && selectedSetId && (
+                  <button
+                    onClick={async () => {
+                      const ok = await confirm({
+                        title: '重新分词并刷新当前清单关键词？',
+                        description:
+                          '将使用最新中文法律词典对当前规则集的检索关键词重新分词提取（不改动规则原文与内容）。',
+                        confirmText: '确认刷新关键词',
+                        variant: 'primary',
+                      });
+                      if (!ok) return;
+                      try {
+                        const res = await api.refreshRuleKeywords(selectedSetId);
+                        await loadRules();
+                        notify('success', `已刷新 ${res.updated_count} 条规则的检索关键词`);
+                      } catch (err) {
+                        notify(
+                          'error',
+                          '刷新关键词失败',
+                          err instanceof Error ? err.message : undefined
+                        );
+                      }
+                    }}
+                    title="使用最新法律词典重新提取当前清单的检索关键词"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    刷新关键词
+                  </button>
                 )}
                 {canEdit && selectedSetId && (
                   <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium cursor-pointer">
@@ -1261,7 +1517,7 @@ export function KnowledgeBasePage({
                       {uploadingKB ? '向量化中...' : '上传制度文档'}
                       <input
                         type="file"
-                        accept=".docx,.pptx,.xlsx,.pdf,.txt,.md"
+                        accept=".doc,.docx,.pptx,.xlsx,.pdf,.txt,.md"
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
@@ -2375,11 +2631,11 @@ export function KnowledgeBasePage({
                           onChange={(e) => setXlsxDocType(e.target.value)}
                           className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
                         >
-                          <option value="PURCHASE">采购合同</option>
-                          <option value="SALES">销售合同</option>
-                          <option value="PROPOSAL">技术/业务方案</option>
-                          <option value="BIDDING">招投标方案</option>
-                          <option value="NDA">保密协议</option>
+                          {docTypes.map((dt) => (
+                            <option key={dt.id} value={dt.code}>
+                              {dt.name}
+                            </option>
+                          ))}
                         </select>
                       </div>
                       <div>
@@ -2519,14 +2775,16 @@ export function KnowledgeBasePage({
         );
       })()}
 
-      {/* Create Rule Set Modal */}
+      {/* Create / Edit Rule Set Modal */}
       {showRuleSetModal && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-5 space-y-3.5">
-            <h3 className="text-base font-bold text-slate-900">新建合规规则集</h3>
+            <h3 className="text-base font-bold text-slate-900">
+              {editingRuleSetId ? '修改合规审查清单' : '新建合规审查清单'}
+            </h3>
             <div className="space-y-3 text-xs">
               <div>
-                <label className="block text-slate-600 mb-1">规则集名称</label>
+                <label className="block text-slate-600 mb-1">清单名称</label>
                 <input
                   value={ruleSetForm.name}
                   onChange={(e) => setRuleSetForm({ ...ruleSetForm, name: e.target.value })}
@@ -2542,11 +2800,11 @@ export function KnowledgeBasePage({
                     onChange={(e) => setRuleSetForm({ ...ruleSetForm, doc_type: e.target.value })}
                     className="w-full rounded-lg border border-slate-300 px-2 py-1.5"
                   >
-                    <option value="PURCHASE">采购合同</option>
-                    <option value="SALES">销售合同</option>
-                    <option value="NDA">保密协议</option>
-                    <option value="PROPOSAL">技术方案</option>
-                    <option value="BIDDING">招投标方案</option>
+                    {docTypes.map((dt) => (
+                      <option key={dt.id} value={dt.code}>
+                        {dt.name}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -2579,24 +2837,249 @@ export function KnowledgeBasePage({
                   className="w-full rounded-lg border border-slate-300 p-2"
                 />
               </div>
+              {editingRuleSetId && (
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ruleSetForm.is_active}
+                    onChange={(e) => setRuleSetForm({ ...ruleSetForm, is_active: e.target.checked })}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  启用该审查清单（停用后工作台默认隐藏）
+                </label>
+              )}
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
-                onClick={() => setShowRuleSetModal(false)}
+                onClick={() => {
+                  setShowRuleSetModal(false);
+                  setEditingRuleSetId(null);
+                }}
                 className="px-3.5 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-100"
               >
                 取消
               </button>
               <button
-                onClick={handleCreateRuleSet}
+                onClick={handleSubmitRuleSet}
                 className="px-4 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white"
               >
-                创建规则集
+                {editingRuleSetId ? '保存修改' : '创建清单'}
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* Document Types CRUD Modal */}
+      {showDocTypeModal && (() => {
+        const kw = docTypeKeyword.trim().toLowerCase();
+        const filteredDocTypes = kw
+          ? docTypes.filter(
+              (dt) =>
+                dt.code.toLowerCase().includes(kw) ||
+                dt.name.toLowerCase().includes(kw) ||
+                (dt.description || '').toLowerCase().includes(kw)
+            )
+          : docTypes;
+
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-3xl w-full max-h-[88vh] flex flex-col overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-600 flex items-center justify-center">
+                    <Tags className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">审查清单文档类型管理</h3>
+                    <p className="text-[11px] text-slate-500">
+                      增删改查自定义文档类型（如劳动合同、租赁合同、数据出境协议等），实时同步至清单与审查工作台。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowDocTypeModal(false)}
+                  className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-500"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs">
+                {/* Create / Edit Form */}
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-800">
+                      {editingDocTypeId ? '编辑文档类型' : '新增文档类型'}
+                    </span>
+                    {editingDocTypeId && (
+                      <button
+                        type="button"
+                        onClick={resetDocTypeForm}
+                        className="text-[11px] text-blue-600 hover:underline"
+                      >
+                        取消编辑，切换为新增
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] text-slate-600 mb-1">类型编码（英文）</label>
+                      <input
+                        value={docTypeForm.code}
+                        onChange={(e) =>
+                          setDocTypeForm({ ...docTypeForm, code: e.target.value.toUpperCase() })
+                        }
+                        placeholder="如 HR_CONTRACT"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] text-slate-600 mb-1">显示名称</label>
+                      <input
+                        value={docTypeForm.name}
+                        onChange={(e) => setDocTypeForm({ ...docTypeForm, name: e.target.value })}
+                        placeholder="如 劳动人事合同"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] text-slate-600 mb-1">适用场景说明</label>
+                      <input
+                        value={docTypeForm.description}
+                        onChange={(e) =>
+                          setDocTypeForm({ ...docTypeForm, description: e.target.value })
+                        }
+                        placeholder="简述该类文档适用范围"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-slate-600 mb-1">排序</label>
+                      <input
+                        type="number"
+                        value={docTypeForm.sort_order}
+                        onChange={(e) =>
+                          setDocTypeForm({ ...docTypeForm, sort_order: Number(e.target.value) })
+                        }
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSubmitDocType}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium"
+                    >
+                      {editingDocTypeId ? <Save className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                      {editingDocTypeId ? '保存修改' : '添加文档类型'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Search & Table */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800">已有文档类型（共 {docTypes.length} 种）</span>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={docTypeKeyword}
+                        onChange={(e) => setDocTypeKeyword(e.target.value)}
+                        placeholder="搜索编码或名称..."
+                        className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 text-xs w-48 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <th className="py-2.5 px-3.5 font-medium">编码</th>
+                          <th className="py-2.5 px-3.5 font-medium">类型名称</th>
+                          <th className="py-2.5 px-3.5 font-medium">说明</th>
+                          <th className="py-2.5 px-3 font-medium">关联统计</th>
+                          <th className="py-2.5 px-3.5 font-medium text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredDocTypes.length === 0 ? (
+                          <tr>
+                            <td colSpan={5} className="py-8 text-center text-slate-400">
+                              暂无匹配的文档类型
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredDocTypes.map((dt) => (
+                            <tr
+                              key={dt.id}
+                              className={`hover:bg-slate-50/70 ${
+                                editingDocTypeId === dt.id ? 'bg-blue-50/60' : ''
+                              }`}
+                            >
+                              <td className="py-2.5 px-3.5 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                                {dt.code}
+                              </td>
+                              <td className="py-2.5 px-3.5 font-semibold text-slate-900 whitespace-nowrap">
+                                {dt.name}
+                              </td>
+                              <td className="py-2.5 px-3.5 text-slate-500 max-w-xs truncate" title={dt.description}>
+                                {dt.description || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">
+                                {dt.rule_set_count} 清单 / {dt.task_count} 任务
+                              </td>
+                              <td className="py-2.5 px-3.5 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingDocTypeId(dt.id);
+                                      setDocTypeForm({
+                                        code: dt.code,
+                                        name: dt.name,
+                                        description: dt.description || '',
+                                        sort_order: dt.sort_order || 0,
+                                      });
+                                    }}
+                                    className="p-1.5 rounded text-slate-400 hover:text-blue-600 hover:bg-blue-50"
+                                    title="编辑类型"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteDocType(dt)}
+                                    className="p-1.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                    title="删除类型"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex justify-end shrink-0">
+                <button
+                  onClick={() => setShowDocTypeModal(false)}
+                  className="px-4 py-1.5 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white"
+                >
+                  完成关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

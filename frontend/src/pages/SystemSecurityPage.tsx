@@ -92,7 +92,7 @@ export function SystemSecurityPage({ currentUser, onSettingsUpdated }: SystemSec
               {settingsData?.ocr_capabilities?.engine_label || '检测中...'}
             </div>
             <div className="text-[11px] text-slate-500 leading-relaxed">
-              支持格式：.docx（含表格与原生批注回写）、.pptx（含幻灯片表格与备注）、.xlsx（多 Sheet 合并单元格展开）、.pdf（文字层直提 + 扫描件 RapidOCR）、.txt/.md
+              支持格式：.doc（Word 97-2003 二进制 / OA 导出兼容格式）、.docx（含表格与原生批注回写）、.pptx（含幻灯片表格与备注）、.xlsx（多 Sheet 合并单元格展开）、.pdf（文字层直提 + 扫描件 RapidOCR）、.txt/.md
             </div>
           </div>
         </div>

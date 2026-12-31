@@ -29,13 +29,17 @@ from app.services.llm_client import (
     load_llm_config,
     persist_outbound_log,
 )
+from app.services.report_exporter import (
+    build_block_tag_section_map,
+    clean_internal_block_tags,
+)
 from app.services.retriever import hybrid_rank
 
 
 _CHECKLIST_SYSTEM_PROMPT = """你是一位资深中国企业法务与合规审查专家。
 你将收到：
 1. 一条企业内部合规审查规则（含适用立场、检查类型、合规标准与红线条件）；
-2. 待审合同/方案中与该规则最相关的脱敏原文段落（已用 [甲方_主体A] 等占位符脱敏）；
+2. 待审合同/方案中与该规则最相关的脱敏原文段落（敏感主体已替换为 某科技公司A、张某 等脱敏词）；
 3. 历史人工标注的例外案例（如有）。
 
 请严格依据脱敏原文与规则做出客观判断，绝不编造原文中不存在的内容。
@@ -76,7 +80,7 @@ _RAG_FALLBACK_SYSTEM_PROMPT = """你是一位资深企业合规审查专家。�
 
 _BATCH_FULLTEXT_SYSTEM_PROMPT = """你是一位资深中国企业法务与合规审查专家。
 你将收到：
-1. 待审合同/方案的【脱敏全文】（已按顺序标注段落锚点 [B001]、[B002]...，敏感主体已用 [甲方_主体A] 等占位符脱敏）；
+1. 待审合同/方案的【脱敏全文】（已按顺序标注段落锚点 [B001]、[B002]...，敏感主体已替换为 某科技公司A、张某 等脱敏词）；
 2. 本批次需要逐项核查的企业内部合规义务清单（1至5条规则，包含合规义务、合规风险、义务溯源、归口部门及历史例外案例）。
 
 核心要求：
@@ -84,7 +88,8 @@ _BATCH_FULLTEXT_SYSTEM_PROMPT = """你是一位资深中国企业法务与合规
 - 严格依据全文原文与每条规则做出客观判断，绝不编造全文中不存在的内容；
 - 必须对本批次中的每一条规则都输出一条结论，rule_code 必须与输入完全一致；
 - block_tag 必须填写定位到的最核心段落编号（例如 "B012"），若为 MISSING 填 ""；
-- quoted_text 必须逐字复制对应段落中的关键原句（不要改写），若为 MISSING 填 ""。
+- quoted_text 必须逐字复制对应段落中的关键原句（不要改写，也不要带上 [B012] 前缀），若为 MISSING 填 ""；
+- 严禁在 analysis、suggestion、quoted_text 正文中出现 B001、[B001]、[List]、[Table] 等内部编号或英文标记；如需指明位置，请使用文档中的真实章节/条款名称（如“第三条 付款方式”）。
 
 请仅返回一个合法 JSON 对象，格式如下：
 {
@@ -107,6 +112,7 @@ _BATCH_VERIFIER_SYSTEM_PROMPT = """你是一位独立的企业合规复核专家
 - AGREED：全文确有明确依据且无其他章节豁免反例；
 - PARTIAL：结论大体成立但依赖业务前提、或原文表述存在解释空间；
 - OVERTURNED：初审存在明显误读、遗漏全文其他位置的例外条款、或引文与原文不符。
+注意：严禁在 notes 复核说明中出现 B001、[B001] 等内部段落锚点编号，请使用文档中的真实章节或条款名称表述位置。
 
 仅返回合法 JSON 对象：
 {
@@ -790,7 +796,7 @@ def _aggregate_blocks_by_section(blocks: List[DocumentBlock]) -> List[_SectionUn
             )
 
     for b in blocks:
-        if b.block_type == "heading":
+        if b.block_type in {"heading", "header", "footer"}:
             continue
         sec = b.section_path or "正文"
         if cur_sec is not None and (sec != cur_sec or cur_len + len(b.desensitized_text) > 1200):
@@ -882,7 +888,7 @@ def run_dual_engine_audit(db: Session, task_id: str):
         task.used_demo_mode = not use_live_llm
         db.commit()
 
-        substantive_blocks = [b for b in blocks if b.block_type != "heading"] or blocks
+        substantive_blocks = [b for b in blocks if b.block_type not in {"heading", "header", "footer"}] or blocks
         block_texts = [f"{b.section_path}\n{b.desensitized_text}" for b in substantive_blocks]
         candidate_pairs = [(b.id, b.desensitized_text) for b in substantive_blocks]
 
@@ -1122,7 +1128,8 @@ def run_dual_engine_audit(db: Session, task_id: str):
                     )
                 )
 
-        # Persist all Checklist findings cleanly on main thread
+        # Persist all Checklist findings cleanly on main thread (sanitizing any stray B00x anchor tags)
+        tag_to_section = build_block_tag_section_map(blocks)
         for out in rule_outputs:
             primary = out.primary
             job = out.job
@@ -1132,7 +1139,9 @@ def run_dual_engine_audit(db: Session, task_id: str):
             raw_severity = str(primary.get("severity", job.default_severity)).upper()
             if raw_severity not in {"HIGH", "MEDIUM", "LOW"}:
                 raw_severity = job.default_severity
-            quoted_text = str(primary.get("quoted_text", "") or "")
+            quoted_text = clean_internal_block_tags(
+                str(primary.get("quoted_text", "") or ""), tag_to_section, is_quote=True
+            )
             llm_rubric = str(primary.get("llm_rubric", "SINGLE_STEP_LOGIC") or "SINGLE_STEP_LOGIC")
 
             conf_score, conf_level, adj_status, matched_block_id, breakdown = compute_confidence(
@@ -1159,10 +1168,10 @@ def run_dual_engine_audit(db: Session, task_id: str):
                     confidence_level=conf_level,
                     confidence_breakdown_json=json.dumps(breakdown, ensure_ascii=False),
                     quoted_text=quoted_text,
-                    analysis=str(primary.get("analysis", "")),
-                    suggestion=str(primary.get("suggestion", "")),
+                    analysis=clean_internal_block_tags(str(primary.get("analysis", "")), tag_to_section),
+                    suggestion=clean_internal_block_tags(str(primary.get("suggestion", "")), tag_to_section),
                     verifier_verdict=out.verifier_verdict,
-                    verifier_notes=out.verifier_notes,
+                    verifier_notes=clean_internal_block_tags(out.verifier_notes, tag_to_section),
                     source_citation=job.source_citation,
                     owner_department=job.owner_department,
                     human_review_status="PENDING",

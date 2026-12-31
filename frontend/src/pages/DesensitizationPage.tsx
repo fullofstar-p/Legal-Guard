@@ -2,13 +2,18 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
+  FileText,
   Loader2,
   Lock,
+  Pencil,
   Plus,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
@@ -28,6 +33,7 @@ const ENTITY_BADGE_COLOR: Record<string, string> = {
   CONTACT: 'bg-amber-100 text-amber-800 border-amber-200',
   ADDRESS: 'bg-teal-100 text-teal-800 border-teal-200',
   AMOUNT: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+  HEADER: 'bg-sky-100 text-sky-800 border-sky-200',
   CUSTOM: 'bg-indigo-100 text-indigo-800 border-indigo-200',
 };
 
@@ -71,8 +77,11 @@ export function DesensitizationPage({
   const [updating, setUpdating] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const [newTerm, setNewTerm] = useState('');
-  const [newTermType, setNewTermType] = useState<'ORG' | 'PERSON' | 'CUSTOM'>('CUSTOM');
+  const [newPlaceholder, setNewPlaceholder] = useState('');
+  const [newTermType, setNewTermType] = useState<'ORG' | 'PERSON' | 'HEADER' | 'CUSTOM'>('ORG');
   const [saveToGlobal, setSaveToGlobal] = useState(true);
+  const [editingEntityId, setEditingEntityId] = useState<string | null>(null);
+  const [editingPlaceholder, setEditingPlaceholder] = useState('');
   const [auditing, setAuditing] = useState(false);
   const [progress, setProgress] = useState({ pct: 0, message: '' });
   const [error, setError] = useState('');
@@ -162,16 +171,19 @@ export function DesensitizationPage({
   const handleAddManualTerm = async () => {
     if (!newTerm.trim()) return;
     const term = newTerm.trim();
+    const customPh = newPlaceholder.trim();
     setUpdating(true);
     try {
       const updated = await api.updateDesensitization(taskId, {
         entities: data?.entities || [],
         add_term: term,
+        add_placeholder: customPh || undefined,
         add_entity_type: newTermType,
         add_to_global_dict: saveToGlobal,
       });
       setData(updated);
       setNewTerm('');
+      setNewPlaceholder('');
       notify(
         'success',
         `已补充脱敏词：${term}`,
@@ -181,6 +193,30 @@ export function DesensitizationPage({
       const msg = err instanceof Error ? err.message : '补充敏感词失败';
       setError(msg);
       notify('error', '补充敏感词失败', msg);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  const handleSavePlaceholder = async (entityId: string) => {
+    if (!data) return;
+    const trimmed = editingPlaceholder.trim();
+    if (!trimmed) {
+      notify('warning', '替换词不能为空');
+      return;
+    }
+    setUpdating(true);
+    try {
+      const next = data.entities.map((e) =>
+        e.id === entityId ? { ...e, placeholder: trimmed } : e
+      );
+      const updated = await api.updateDesensitization(taskId, { entities: next });
+      setData(updated);
+      setEditingEntityId(null);
+      setEditingPlaceholder('');
+      notify('success', `已更新替换词为：${trimmed}`);
+    } catch (err) {
+      notify('error', '更新替换词失败', err instanceof Error ? err.message : undefined);
     } finally {
       setUpdating(false);
     }
@@ -307,14 +343,32 @@ export function DesensitizationPage({
           </div>
         </div>
 
-        <button
-          onClick={handleConfirmAndAudit}
-          disabled={updating}
-          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm transition-colors"
-        >
-          <ShieldCheck className="w-4 h-4" />
-          确认无敏感泄露，开始 AI 合规审查
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href={`/api/tasks/${taskId}/export/desensitized-txt`}
+            onClick={() => notify('info', '正在导出脱敏纯文本 (.txt)...')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            导出脱敏 TXT
+          </a>
+          <a
+            href={`/api/tasks/${taskId}/export/desensitized`}
+            onClick={() => notify('info', '正在按原字体排版无损生成脱敏文件...')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold"
+          >
+            <Download className="w-3.5 h-3.5" />
+            导出脱敏文件（原格式）
+          </a>
+          <button
+            onClick={handleConfirmAndAudit}
+            disabled={updating}
+            className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm transition-colors"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            确认无敏感泄露，开始 AI 合规审查
+          </button>
+        </div>
       </div>
 
       {/* Offline Security Banner */}
@@ -362,7 +416,18 @@ export function DesensitizationPage({
 
             {(data?.blocks || []).map((b) => (
               <div key={b.id} className="leading-relaxed">
-                {b.block_type === 'heading' ? (
+                {b.block_type === 'header' || b.block_type === 'footer' ? (
+                  <div className="px-3 py-2 rounded-lg bg-sky-50/70 border border-dashed border-sky-300 text-xs text-slate-700 flex items-start gap-2">
+                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-semibold text-[10px]">
+                      {b.block_type === 'header' ? '页眉' : '页脚'}
+                    </span>
+                    <span className="whitespace-pre-wrap break-all">
+                      {showRaw
+                        ? b.raw_text
+                        : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
+                    </span>
+                  </div>
+                ) : b.block_type === 'heading' ? (
                   <h3 className="text-base font-bold text-slate-900 pt-2">
                     {showRaw
                       ? b.raw_text
@@ -394,19 +459,22 @@ export function DesensitizationPage({
             <div className="flex gap-1.5">
               <select
                 value={newTermType}
-                onChange={(e) => setNewTermType(e.target.value as 'ORG' | 'PERSON' | 'CUSTOM')}
+                onChange={(e) =>
+                  setNewTermType(e.target.value as 'ORG' | 'PERSON' | 'HEADER' | 'CUSTOM')
+                }
                 className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700"
               >
-                <option value="CUSTOM">敏感词</option>
-                <option value="ORG">公司主体</option>
+                <option value="ORG">公司机构</option>
                 <option value="PERSON">自然人</option>
+                <option value="HEADER">页眉标识</option>
+                <option value="CUSTOM">自定义词</option>
               </select>
               <input
                 type="text"
                 value={newTerm}
                 onChange={(e) => setNewTerm(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleAddManualTerm()}
-                placeholder="输入或在左侧划选..."
+                placeholder="输入或在左侧划选原文..."
                 className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
               <button
@@ -418,6 +486,14 @@ export function DesensitizationPage({
                 脱敏
               </button>
             </div>
+            <input
+              type="text"
+              value={newPlaceholder}
+              onChange={(e) => setNewPlaceholder(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleAddManualTerm()}
+              placeholder="自定义替换词（留空则自动生成如：某公司A / 张某）"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
             <label className="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
               <input
                 type="checkbox"
@@ -461,12 +537,54 @@ export function DesensitizationPage({
                             <div className="text-xs font-medium text-slate-900 break-all">
                               {ent.original}
                             </div>
-                            <div className="flex items-center gap-1.5 mt-1">
-                              <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${badgeCls}`}>
-                                {ent.placeholder}
-                              </span>
-                              <span className="text-[10px] text-slate-400">命中 {ent.count} 处</span>
-                            </div>
+                            {editingEntityId === ent.id ? (
+                              <div className="flex items-center gap-1 mt-1.5">
+                                <input
+                                  type="text"
+                                  value={editingPlaceholder}
+                                  onChange={(e) => setEditingPlaceholder(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSavePlaceholder(ent.id);
+                                    if (e.key === 'Escape') setEditingEntityId(null);
+                                  }}
+                                  autoFocus
+                                  className="w-32 rounded border border-blue-400 bg-white px-1.5 py-0.5 text-[11px] focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                />
+                                <button
+                                  onClick={() => handleSavePlaceholder(ent.id)}
+                                  disabled={updating}
+                                  title="保存替换词"
+                                  className="p-0.5 rounded bg-blue-600 text-white hover:bg-blue-700"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                                <button
+                                  onClick={() => setEditingEntityId(null)}
+                                  title="取消"
+                                  className="p-0.5 rounded bg-slate-200 text-slate-600 hover:bg-slate-300"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${badgeCls}`}>
+                                  {ent.placeholder}
+                                </span>
+                                <button
+                                  onClick={() => {
+                                    setEditingEntityId(ent.id);
+                                    setEditingPlaceholder(ent.placeholder);
+                                  }}
+                                  disabled={updating}
+                                  title="自定义替换词"
+                                  className="p-0.5 rounded text-slate-400 hover:text-blue-600 hover:bg-blue-50"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                                <span className="text-[10px] text-slate-400">命中 {ent.count} 处</span>
+                              </div>
+                            )}
                           </div>
                           <div className="flex flex-col items-end gap-1 shrink-0">
                             <button

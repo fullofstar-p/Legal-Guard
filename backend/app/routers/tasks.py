@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import shutil
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import uuid
 from urllib.parse import quote
 
@@ -32,7 +32,7 @@ from app.models import (
     SystemSetting,
     User,
 )
-from app.schemas import BatchDeleteRequest, FindingReviewUpdate, FromSampleRequest, UpdateEntitiesRequest
+from app.schemas import BatchDeleteRequest, FindingReviewUpdate, UpdateEntitiesRequest
 from app.security import decrypt_mapping, encrypt_mapping
 from app.services.audit_engine import run_dual_engine_audit
 from app.services.confidence import verify_quote_grounding
@@ -43,6 +43,7 @@ from app.services.desensitizer import (
     detect_and_mask_blocks,
     dicts_to_entities,
     entities_to_dicts,
+    generate_natural_placeholder,
     restore_text,
 )
 from app.services.embedding_client import load_embedding_config
@@ -50,7 +51,12 @@ from app.services.llm_client import load_llm_config
 from app.services.ocr_engine import get_ocr_capabilities
 from app.services.parser import parse_document
 from app.services.report_exporter import (
+    build_block_tag_section_map,
+    clean_internal_block_tags,
     export_annotated_docx,
+    export_desensitized_docx,
+    export_desensitized_native,
+    export_desensitized_text,
     export_findings_csv,
     export_printable_html_report,
     export_summary_report_docx,
@@ -127,11 +133,13 @@ def _create_task_from_file(
     whitelist = [t.term for t in terms if t.is_whitelist]
 
     raw_texts = [b.raw_text for b in parse_res.blocks]
+    block_types = [b.block_type for b in parse_res.blocks]
     masked_texts, entities, mapping = detect_and_mask_blocks(
         raw_texts,
         amount_strategy=amount_strategy,
         custom_terms=custom_terms,
         whitelist=whitelist,
+        block_types=block_types,
     )
 
     ret_row = db.get(SystemSetting, "file_retention_days")
@@ -242,30 +250,34 @@ def get_dashboard_stats(
         "embedding_provider": emb_cfg.provider,
         "embedding_model": emb_cfg.model if emb_cfg.provider != "LOCAL_HASH" else "本地轻量字词哈希 (128d)",
         "ocr_capabilities": get_ocr_capabilities(),
-        "samples": [
-            {
-                "key": "purchase_contract",
-                "title": "2026年度IT设备采购框架合同_样本.docx",
-                "desc": "含报价表格、违约金超限(35%)、质保不足(6个月)、缺失保密/廉洁条款、模糊知识产权及自动续约陷阱",
-                "doc_type": "PURCHASE",
-                "party_stance": "PARTY_A",
-            },
-            {
-                "key": "tech_proposal",
-                "title": "智慧园区数据平台技术方案_样本.docx",
-                "desc": "含 AGPL-3.0 开源红线、99.999% SLA 超标承诺、缺失灾备方案及模糊验收措辞",
-                "doc_type": "PROPOSAL",
-                "party_stance": "NEUTRAL",
-            },
-            {
-                "key": "bidding_pptx",
-                "title": "智慧云底座招投标演示方案_样本.pptx",
-                "desc": "PPTX 幻灯片方案样本，含原生架构表格、AGPL-3.0 闭源封装红线与 99.995% SLA 超标承诺",
-                "doc_type": "PROPOSAL",
-                "party_stance": "NEUTRAL",
-            },
-        ],
     }
+
+
+def _resolve_task_rule_sets(db: Session, task: AuditTask) -> Tuple[List[str], List[dict]]:
+    """Resolve all selected RuleSets for a task in exact selection order."""
+    try:
+        rs_ids = json.loads(task.rule_set_ids_json or "[]")
+        if not isinstance(rs_ids, list) or not rs_ids:
+            rs_ids = [task.rule_set_id]
+    except Exception:
+        rs_ids = [task.rule_set_id]
+    rs_ids = [str(rid) for rid in rs_ids if rid]
+
+    if not rs_ids:
+        return [], []
+    rows = db.query(RuleSet).filter(RuleSet.id.in_(rs_ids)).all()
+    by_id = {r.id: r for r in rows}
+    resolved = [
+        {
+            "id": by_id[rid].id,
+            "name": by_id[rid].name,
+            "doc_type": by_id[rid].doc_type,
+            "party_stance": by_id[rid].party_stance,
+        }
+        for rid in rs_ids
+        if rid in by_id
+    ]
+    return rs_ids, resolved
 
 
 @router.get("")
@@ -295,13 +307,18 @@ def list_tasks(
         missing = sum(1 for f in findings if (f.human_override_status or f.status) == "MISSING")
         uncertain = sum(1 for f in findings if (f.human_override_status or f.status) == "UNCERTAIN")
         compliant = sum(1 for f in findings if (f.human_override_status or f.status) == "COMPLIANT")
+        rs_ids, resolved_sets = _resolve_task_rule_sets(db, t)
+        eff_doc_type = resolved_sets[0]["doc_type"] if resolved_sets else t.doc_type
+        eff_stance = resolved_sets[0]["party_stance"] if resolved_sets else t.party_stance
         out.append(
             {
                 "id": t.id,
                 "file_name": t.file_name,
                 "file_ext": t.file_ext,
-                "doc_type": t.doc_type,
-                "party_stance": t.party_stance,
+                "doc_type": eff_doc_type,
+                "party_stance": eff_stance,
+                "rule_set_ids": rs_ids,
+                "rule_sets": resolved_sets,
                 "amount_strategy": t.amount_strategy,
                 "status": t.status,
                 "progress_pct": t.progress_pct,
@@ -337,6 +354,11 @@ def delete_task(
             p.unlink()
         except Exception:
             pass
+    for cached in (settings.data_path / "exports").glob(f"{task.id}_*"):
+        try:
+            cached.unlink()
+        except Exception:
+            pass
     db.delete(task)
     db.commit()
     return {"ok": True}
@@ -362,6 +384,11 @@ def batch_delete_tasks(
                 p.unlink()
             except Exception:
                 pass
+        for cached in (settings.data_path / "exports").glob(f"{task.id}_*"):
+            try:
+                cached.unlink()
+            except Exception:
+                pass
         db.delete(task)
     db.commit()
     return {"deleted_count": len(tasks)}
@@ -378,10 +405,10 @@ async def upload_and_desensitize(
 ):
     orig_name = file.filename or "document.docx"
     ext = Path(orig_name).suffix.lower()
-    if ext not in {".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md"}:
+    if ext not in {".doc", ".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md"}:
         raise HTTPException(
             status_code=400,
-            detail=f"暂不支持 {ext}，请上传 .docx / .pptx / .xlsx / .pdf / .txt / .md 文件",
+            detail=f"暂不支持 {ext}，请上传 .doc / .docx / .pptx / .xlsx / .pdf / .txt / .md 文件",
         )
 
     parsed_ids = _parse_rule_set_ids(rule_set_id, rule_set_ids)
@@ -400,49 +427,6 @@ async def upload_and_desensitize(
         rule_set_id=parsed_ids[0],
         rule_set_ids=parsed_ids,
         amount_strategy=amount_strategy,
-    )
-    return {"task_id": task.id, "status": task.status}
-
-
-@router.post("/from-sample")
-def create_from_sample(
-    body: FromSampleRequest,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    sample_map = {
-        "purchase_contract": ("2026年度IT设备采购框架合同_样本.docx", "PURCHASE"),
-        "tech_proposal": ("智慧园区数据平台技术方案_样本.docx", "PROPOSAL"),
-        "bidding_pptx": ("智慧云底座招投标演示方案_样本.pptx", "PROPOSAL"),
-    }
-    if body.sample_key not in sample_map:
-        raise HTTPException(status_code=400, detail="未知的样本标识")
-
-    fname, default_doc_type = sample_map[body.sample_key]
-    sample_src = settings.data_path / "sample_docs" / fname
-    if not sample_src.exists():
-        raise HTTPException(status_code=404, detail="演示样本文件未生成，请重启后端初始化")
-
-    parsed_ids = _parse_rule_set_ids(body.rule_set_id, body.rule_set_ids)
-    if not parsed_ids:
-        rs = db.query(RuleSet).filter(RuleSet.doc_type == default_doc_type, RuleSet.is_active == True).first()
-        if not rs:
-            rs = db.query(RuleSet).first()
-        if not rs:
-            raise HTTPException(status_code=404, detail="系统中暂无可用规则集")
-        parsed_ids = [rs.id]
-
-    dest = settings.data_path / "uploads" / f"{uuid.uuid4()}{sample_src.suffix.lower()}"
-    shutil.copy2(sample_src, dest)
-
-    task = _create_task_from_file(
-        db,
-        user=user,
-        src_path=dest,
-        original_filename=fname,
-        rule_set_id=parsed_ids[0],
-        rule_set_ids=parsed_ids,
-        amount_strategy=body.amount_strategy,
     )
     return {"task_id": task.id, "status": task.status}
 
@@ -524,10 +508,25 @@ def update_desensitization_entities(
         existing = next((e for e in entities if e.original == term), None)
         if existing:
             existing.enabled = True
+            if body.add_placeholder and body.add_placeholder.strip():
+                existing.placeholder = body.add_placeholder.strip()
         else:
             idx = len(entities) + 1
             etype = body.add_entity_type or "CUSTOM"
-            ph = f"[自定义敏感词_{idx}]"
+            used_phs = {e.placeholder for e in entities if e.placeholder}
+            if body.add_placeholder and body.add_placeholder.strip():
+                ph = body.add_placeholder.strip()
+            else:
+                counters: dict = {}
+                for e in entities:
+                    counters[e.entity_type] = counters.get(e.entity_type, 0) + 1
+                ph, _ = generate_natural_placeholder(
+                    term,
+                    etype,
+                    counters,
+                    used_phs,
+                    full_text,
+                )
             entities.append(
                 DetectedEntity(
                     id=f"ent_manual_{idx}",
@@ -663,9 +662,10 @@ def get_review_workspace(
     findings_out = []
 
     substantive_pairs = [
-        (b.id, b.raw_text) for b in blocks if b.block_type != "heading"
+        (b.id, b.raw_text) for b in blocks if b.block_type not in {"heading", "header", "footer"}
     ] or [(b.id, b.raw_text) for b in blocks]
     block_text_map = {b.id: b.raw_text for b in blocks}
+    tag_to_section = build_block_tag_section_map(blocks)
 
     for f in findings:
         eff_status = f.human_override_status or f.status
@@ -679,7 +679,9 @@ def get_review_workspace(
         except Exception:
             breakdown = {}
 
-        restored_quote = restore_text(f.quoted_text, mapping)
+        restored_quote = clean_internal_block_tags(
+            restore_text(f.quoted_text, mapping), tag_to_section, is_quote=True
+        )
 
         # Self-healing anchor verification: ensure block_id accurately matches the restored quote
         # (fixes any legacy tasks audited before improved grounding, and prevents stale mis-anchors)
@@ -715,10 +717,10 @@ def get_review_workspace(
                 "confidence_level": f.confidence_level,
                 "confidence_breakdown": breakdown,
                 "quoted_text": restored_quote,
-                "analysis": restore_text(f.analysis, mapping),
-                "suggestion": restore_text(f.suggestion, mapping),
+                "analysis": clean_internal_block_tags(restore_text(f.analysis, mapping), tag_to_section),
+                "suggestion": clean_internal_block_tags(restore_text(f.suggestion, mapping), tag_to_section),
                 "verifier_verdict": f.verifier_verdict,
-                "verifier_notes": restore_text(f.verifier_notes, mapping),
+                "verifier_notes": clean_internal_block_tags(restore_text(f.verifier_notes, mapping), tag_to_section),
                 "source_citation": f.source_citation,
                 "owner_department": f.owner_department or "",
                 "human_review_status": f.human_review_status,
@@ -739,25 +741,23 @@ def get_review_workspace(
         )
     )
 
-    try:
-        rs_ids = json.loads(task.rule_set_ids_json or "[]")
-        if not isinstance(rs_ids, list) or not rs_ids:
-            rs_ids = [task.rule_set_id]
-    except Exception:
-        rs_ids = [task.rule_set_id]
+    rs_ids, resolved_sets = _resolve_task_rule_sets(db, task)
+    eff_doc_type = resolved_sets[0]["doc_type"] if resolved_sets else task.doc_type
+    eff_stance = resolved_sets[0]["party_stance"] if resolved_sets else task.party_stance
 
     return {
         "task": {
             "id": task.id,
             "file_name": task.file_name,
             "file_ext": task.file_ext,
-            "doc_type": task.doc_type,
-            "party_stance": task.party_stance,
+            "doc_type": eff_doc_type,
+            "party_stance": eff_stance,
             "rule_set_ids": rs_ids,
+            "rule_sets": resolved_sets,
             "status": task.status,
             "used_demo_mode": task.used_demo_mode,
             "has_tracked_changes": task.has_tracked_changes,
-            "can_export_annotated_docx": task.file_ext == ".docx",
+            "can_export_annotated_docx": task.file_ext in {".docx", ".doc"},
             "completed_at": task.completed_at.isoformat() if task.completed_at else None,
         },
         "counts": {
@@ -804,20 +804,27 @@ def review_finding(
     if not finding:
         raise HTTPException(status_code=404, detail="未找到对应审查结论")
 
+    prev_review_status = finding.human_review_status
+    prev_notes = finding.human_notes
+
     finding.human_review_status = body.human_review_status
     if body.human_override_status:
         finding.human_override_status = body.human_override_status
-    elif body.human_review_status == "PENDING":
+    elif body.human_review_status in {"PENDING", "ACCEPTED", "FALSE_POSITIVE"}:
         finding.human_override_status = None
-    finding.human_notes = body.human_notes
+    finding.human_notes = "" if body.human_review_status == "PENDING" else body.human_notes
 
     # Close the continuous-improvement feedback loop (requires tasks:review or kb:write)
     saved_exception = False
+    removed_exception = False
+    can_manage_exc = user_has_permission(user, "tasks:review", db) or user_has_permission(
+        user, "kb:write", db
+    )
     if (
         body.human_review_status == "FALSE_POSITIVE"
         and body.save_as_exception
         and finding.rule_id
-        and (user_has_permission(user, "tasks:review", db) or user_has_permission(user, "kb:write", db))
+        and can_manage_exc
     ):
         db.add(
             RuleFeedbackExample(
@@ -829,9 +836,35 @@ def review_finding(
             )
         )
         saved_exception = True
+    elif (
+        body.human_review_status == "PENDING"
+        and prev_review_status == "FALSE_POSITIVE"
+        and finding.rule_id
+        and can_manage_exc
+    ):
+        # Undo false-positive marking: also withdraw the most recently precipitated matching exception
+        expected_quote = finding.quoted_text or "(条款缺失类误报)"
+        expected_reason = prev_notes or "法务人工复核确认为业务可接受例外"
+        matched_exc = (
+            db.query(RuleFeedbackExample)
+            .filter(
+                RuleFeedbackExample.rule_id == finding.rule_id,
+                RuleFeedbackExample.quoted_text == expected_quote,
+                RuleFeedbackExample.reason == expected_reason,
+            )
+            .order_by(RuleFeedbackExample.created_at.desc())
+            .first()
+        )
+        if matched_exc:
+            db.delete(matched_exc)
+            removed_exception = True
 
     db.commit()
-    return {"ok": True, "saved_exception": saved_exception}
+    return {
+        "ok": True,
+        "saved_exception": saved_exception,
+        "removed_exception": removed_exception,
+    }
 
 
 @router.post("/{task_id}/findings/accept-high-confidence")
@@ -873,8 +906,14 @@ def download_printable_html_report(
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task_id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
-    html_str = export_printable_html_report(task, findings, mapping)
+    html_str = export_printable_html_report(task, findings, mapping, blocks=blocks)
     return HTMLResponse(content=html_str)
 
 
@@ -889,8 +928,14 @@ def download_findings_csv(
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task_id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
-    csv_bytes = export_findings_csv(task, findings, mapping)
+    csv_bytes = export_findings_csv(task, findings, mapping, blocks=blocks)
     stem = Path(task.file_name).stem
     encoded = quote(f"{stem}_合规审查台账.csv")
     return Response(
@@ -903,6 +948,7 @@ def download_findings_csv(
 @router.get("/{task_id}/export/annotated-docx")
 def download_annotated_docx(
     task_id: str,
+    scope: str = Query("all"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -910,22 +956,120 @@ def download_annotated_docx(
     if not task:
         raise HTTPException(status_code=404, detail="未找到审查任务")
     assert_task_access(task, user, db)
-    if task.file_ext != ".docx":
-        raise HTTPException(status_code=400, detail="仅 .docx 原文档支持原生批注回写，请使用汇总报告导出")
+    if task.file_ext not in {".docx", ".doc"}:
+        raise HTTPException(status_code=400, detail="仅 .doc / .docx 原文档支持原生批注回写，请使用汇总报告导出")
 
+    only_accepted = scope.strip().lower() == "accepted"
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
     blocks = db.query(DocumentBlock).filter(DocumentBlock.task_id == task_id).all()
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
 
     stem = Path(task.file_name).stem
-    out_file = settings.data_path / "exports" / f"{task_id}_annotated.docx"
-    export_annotated_docx(task, blocks, findings, mapping, out_file)
+    suffix_tag = "accepted_annotated" if only_accepted else "annotated"
+    out_file = settings.data_path / "exports" / f"{task_id}_{suffix_tag}.docx"
+    try:
+        export_annotated_docx(task, blocks, findings, mapping, out_file, only_accepted=only_accepted)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    download_name = f"{stem}_AI合规批注版.docx"
+    download_name = f"{stem}_{'已采纳批注版' if only_accepted else 'AI合规批注版'}.docx"
     encoded = quote(download_name)
     return FileResponse(
         path=str(out_file),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )
+
+
+@router.get("/{task_id}/export/desensitized")
+def download_desensitized_native(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    task = db.get(AuditTask, task_id)
+    if not task or not task.vault:
+        raise HTTPException(status_code=404, detail="未找到审查任务或脱敏数据")
+    assert_task_access(task, user, db)
+
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task_id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
+    entities = json.loads(task.vault.entities_json or "[]")
+    out_file, download_name, media_type, preserved = export_desensitized_native(
+        task, blocks, entities, settings.data_path / "exports"
+    )
+    encoded = quote(download_name)
+    return FileResponse(
+        path=str(out_file),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+            "X-Format-Preserved": "true" if preserved else "false",
+        },
+    )
+
+
+@router.get("/{task_id}/export/desensitized-docx")
+def download_desensitized_docx(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    task = db.get(AuditTask, task_id)
+    if not task or not task.vault:
+        raise HTTPException(status_code=404, detail="未找到审查任务或脱敏数据")
+    assert_task_access(task, user, db)
+
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task_id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
+    entities = json.loads(task.vault.entities_json or "[]")
+    stem = Path(task.file_name).stem
+    out_file = settings.data_path / "exports" / f"{task_id}_desensitized.docx"
+    _, preserved = export_desensitized_docx(task, blocks, entities, out_file)
+
+    download_name = f"{stem}_脱敏版.docx"
+    encoded = quote(download_name)
+    return FileResponse(
+        path=str(out_file),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+            "X-Format-Preserved": "true" if preserved else "false",
+        },
+    )
+
+
+@router.get("/{task_id}/export/desensitized-txt")
+def download_desensitized_txt(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    task = db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到审查任务")
+    assert_task_access(task, user, db)
+
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task_id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
+    txt_bytes = export_desensitized_text(task, blocks)
+    stem = Path(task.file_name).stem
+    encoded = quote(f"{stem}_脱敏版.txt")
+    return Response(
+        content=txt_bytes,
+        media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
     )
 
@@ -942,11 +1086,17 @@ def download_summary_report(
     assert_task_access(task, user, db)
 
     mapping = decrypt_mapping(task.vault.encrypted_mapping) if task.vault else {}
+    blocks = (
+        db.query(DocumentBlock)
+        .filter(DocumentBlock.task_id == task_id)
+        .order_by(DocumentBlock.order_index.asc())
+        .all()
+    )
     findings = db.query(AuditFinding).filter(AuditFinding.task_id == task_id).all()
 
     stem = Path(task.file_name).stem
     out_file = settings.data_path / "exports" / f"{task_id}_report.docx"
-    export_summary_report_docx(task, findings, mapping, out_file)
+    export_summary_report_docx(task, findings, mapping, out_file, blocks=blocks)
 
     download_name = f"{stem}_合规审查报告.docx"
     encoded = quote(download_name)

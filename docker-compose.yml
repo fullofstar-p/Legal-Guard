@@ -45,9 +45,9 @@ services:
       FILE_RETENTION_DAYS: ${FILE_RETENTION_DAYS:-7}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
-      LLM_MAIN_MODEL: ${LLM_MAIN_MODEL:-deepseek-chat}
-      LLM_VERIFIER_MODEL: ${LLM_VERIFIER_MODEL:-deepseek-chat}
-      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-deepseek-chat}
+      LLM_MAIN_MODEL: ${LLM_MAIN_MODEL:-deepseek-flash}
+      LLM_VERIFIER_MODEL: ${LLM_VERIFIER_MODEL:-deepseek-v4-pro}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-deepseek-flash}
     volumes:
       - app_data:/app/data
     ports:

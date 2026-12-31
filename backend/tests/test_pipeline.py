@@ -14,7 +14,100 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services.confidence import compute_confidence
 from app.services.desensitizer import detect_and_mask_blocks, restore_text
+from app.services.doc_legacy import write_simple_doc_ole2
+from app.services.docx_xml import write_simple_docx
+from app.services.parser import parse_document
+from app.services.pptx_xml import write_simple_pptx
 from app.services.xlsx_xml import write_simple_xlsx
+
+
+def _upload_test_fixture(
+    client: TestClient,
+    headers: dict,
+    kind: str,
+    amount_strategy: str = "RANGE",
+) -> str:
+    """Builds an isolated test contract/proposal fixture in _TEST_DIR and uploads via /api/tasks/upload."""
+    sets = client.get("/api/kb/rule-sets", headers=headers).json()
+    if kind == "purchase_contract":
+        rs = next((s for s in sets if s["doc_type"] == "PURCHASE"), sets[0])
+        fp = _TEST_DIR / "fixture_purchase_contract.docx"
+        if not fp.exists():
+            write_simple_docx(
+                fp,
+                [
+                    ("title", "2026年度IT设备及服务器采购框架合同"),
+                    ("p", "甲方（采购方）：星辰智能科技有限公司\n法定代表人：张明远    统一社会信用代码：91110108MA01ABCD88    联系电话：13800138999"),
+                    ("p", "乙方（供货方）：华云数据设备股份有限公司\n法定代表人：李志强    银行账号：7559123456789012345"),
+                    ("h1", "第一条 采购标的与合同总金额"),
+                    ("p", "甲方向乙方采购天穹核心项目所需服务器，含税总金额人民币 2,680,000 元。"),
+                    ("table", [["设备名称", "规格型号", "数量", "含税小计（元）"], ["GPU 推理服务器", "HY-G8000", "4 台", "2,200,000"]]),
+                    ("h1", "第二条 付款方式与账期"),
+                    ("p", "设备验收合格且甲方收到乙方开具合法等额增值税专用发票后 45 个工作日内支付合同款项。"),
+                    ("h1", "第三条 验收标准与质保期"),
+                    ("p", "乙方自最终验收合格之日起提供 6 个月的免费原厂质保服务。"),
+                    ("h1", "第四条 违约责任与赔偿"),
+                    ("p", "甲方违约金最高可达合同总金额的 35%，且甲方需承担全部直接及间接损失。"),
+                    ("h1", "第五条 知识产权归属"),
+                    ("p", "定制开发成果由双方本着友好协商原则另行合理约定归属。"),
+                    ("h1", "第六条 转包与分包限制"),
+                    ("p", "未经甲方事先书面同意，乙方不得将合同义务转包或分包给任何第三方。"),
+                    ("h1", "第七条 合同期限与续约"),
+                    ("p", "若未提前 60 日书面通知终止，则本合同自动续约一年。"),
+                    ("h1", "第八条 争议解决"),
+                    ("p", "协商不成的，向乙方所在地有管辖权的人民法院提起诉讼。"),
+                ],
+            )
+        fname = "2026年度IT设备采购框架合同_测试.docx"
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    elif kind == "tech_proposal":
+        rs = next((s for s in sets if s["doc_type"] == "PROPOSAL"), sets[0])
+        fp = _TEST_DIR / "fixture_tech_proposal.docx"
+        if not fp.exists():
+            write_simple_docx(
+                fp,
+                [
+                    ("title", "星辰智慧园区数据中台建设技术方案"),
+                    ("p", "投标单位：星辰智能科技有限公司    项目经理：陈思远    联系电话：13911223344    预算：4,500,000 元"),
+                    ("h1", "一、总体技术架构与开源组件选型"),
+                    ("p", "核心引擎直接集成 AGPL-3.0 协议的开源组件并进行闭源二次封装交付。"),
+                    ("h1", "二、系统可用性与 SLA 服务承诺"),
+                    ("p", "本方案承诺系统可用性 SLA 达到 99.999%。"),
+                    ("h1", "三、数据存储与安全合规设计"),
+                    ("p", "敏感数据均境内存储，严格满足等保三级及《数据安全法》要求。"),
+                    ("h1", "四、交付里程碑与验收边界"),
+                    ("p", "各方将在合理商业努力下共同推进终验。"),
+                ],
+            )
+        fname = "智慧园区数据平台技术方案_测试.docx"
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        rs = next((s for s in sets if s["doc_type"] == "PROPOSAL"), sets[0])
+        fp = _TEST_DIR / "fixture_bidding_pptx.pptx"
+        if not fp.exists():
+            write_simple_pptx(
+                fp,
+                [
+                    ("智慧云底座投标演示方案", ["投标单位：星辰智能科技有限公司    负责人：赵启明    电话：13688889999"], None),
+                    (
+                        "核心架构与开源组件清单",
+                        ["直接集成 AGPL-3.0 协议组件闭源交付。", "数据境内存储满足等保三级与《数据安全法》。"],
+                        [["模块", "开源协议"], ["实时同步网关", "AGPL-3.0"]],
+                    ),
+                    ("运维保障与 SLA", ["承诺系统可用性 SLA 达到 99.995%，验收另行友好确认。"], None),
+                ],
+            )
+        fname = "智慧云底座招投标演示方案_样本.pptx"
+        mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+    res = client.post(
+        "/api/tasks/upload",
+        headers=headers,
+        data={"rule_set_id": rs["id"], "amount_strategy": amount_strategy},
+        files={"file": (fname, fp.read_bytes(), mime)},
+    )
+    assert res.status_code == 200, f"Upload failed: {res.text}"
+    return res.json()["task_id"]
 
 
 def _auth_headers(client: TestClient, username: str = "admin", password: str = "Admin@123") -> dict:
@@ -109,21 +202,38 @@ def test_end_to_end_sample_contract_audit_and_native_docx_comments():
         assert dash.status_code == 200
         assert dash.json()["kpi"]["published_rules"] >= 10
 
-        # 2. Create task from real sample .docx
-        create_res = client.post(
-            "/api/tasks/from-sample",
-            headers=h_legal,
-            json={"sample_key": "purchase_contract", "amount_strategy": "RANGE"},
-        )
-        assert create_res.status_code == 200
-        task_id = create_res.json()["task_id"]
+        # 2. Create task by uploading a real .docx contract
+        task_id = _upload_test_fixture(client, h_legal, "purchase_contract", "RANGE")
 
-        # 3. Inspect desensitization preview
+        # 3. Inspect desensitization preview & export desensitized .docx / .txt BEFORE audit
         des_res = client.get(f"/api/tasks/{task_id}/desensitization", headers=h_legal)
         assert des_res.status_code == 200
         des_data = des_res.json()
         assert len(des_data["entities"]) >= 4
         assert len(des_data["blocks"]) >= 8
+
+        des_docx_res = client.get(f"/api/tasks/{task_id}/export/desensitized-docx", headers=h_legal)
+        assert des_docx_res.status_code == 200
+        tmp_des = _TEST_DIR / "_test_verify_desensitized.docx"
+        tmp_des.write_bytes(des_docx_res.content)
+        with zipfile.ZipFile(tmp_des, "r") as zf:
+            des_xml = zf.read("word/document.xml").decode("utf-8")
+            # Sensitive entities must be completely masked, while thresholds stay intact!
+            assert "星辰智能科技有限公司" not in des_xml
+            assert "张明远" not in des_xml
+            assert "7559123456789012345" not in des_xml
+            assert "35%" in des_xml
+            assert "45 个工作日" in des_xml
+            assert "某公司" in des_xml
+            assert "张某" in des_xml
+            assert "138****8999" in des_xml
+
+        des_txt_res = client.get(f"/api/tasks/{task_id}/export/desensitized-txt", headers=h_legal)
+        assert des_txt_res.status_code == 200
+        des_txt = des_txt_res.content.decode("utf-8")
+        assert "星辰智能科技有限公司" not in des_txt
+        assert "张明远" not in des_txt
+        assert "35%" in des_txt
 
         # 4. Confirm & run dual-engine audit (TestClient executes BackgroundTasks synchronously!)
         conf_res = client.post(f"/api/tasks/{task_id}/confirm-and-audit", headers=h_legal)
@@ -145,8 +255,10 @@ def test_end_to_end_sample_contract_audit_and_native_docx_comments():
         all_block_text = "\n".join(b["text"] for b in rev["blocks"])
         assert "星辰智能科技有限公司" in all_block_text
 
-        # 6. Mark one finding as FALSE_POSITIVE & save exception
-        first_finding_id = rev["findings"][0]["id"]
+        # 6. Mark one finding as FALSE_POSITIVE & save exception, then verify Undo (PENDING) cleanly withdraws it
+        first_finding = rev["findings"][0]
+        first_finding_id = first_finding["id"]
+        orig_status = first_finding["status"]
         patch_res = client.patch(
             f"/api/tasks/{task_id}/findings/{first_finding_id}",
             headers=h_legal,
@@ -157,6 +269,41 @@ def test_end_to_end_sample_contract_audit_and_native_docx_comments():
             },
         )
         assert patch_res.status_code == 200
+        assert patch_res.json()["saved_exception"] is True
+
+        undo_fp = client.patch(
+            f"/api/tasks/{task_id}/findings/{first_finding_id}",
+            headers=h_legal,
+            json={"human_review_status": "PENDING"},
+        )
+        assert undo_fp.status_code == 200
+        assert undo_fp.json()["removed_exception"] is True
+
+        # Override to COMPLIANT then Undo -> restores original AI status
+        ov_res = client.patch(
+            f"/api/tasks/{task_id}/findings/{first_finding_id}",
+            headers=h_legal,
+            json={
+                "human_review_status": "OVERRIDDEN",
+                "human_override_status": "COMPLIANT",
+                "human_notes": "人工改判测试",
+            },
+        )
+        assert ov_res.status_code == 200
+        rev_ov = client.get(f"/api/tasks/{task_id}/review", headers=h_legal).json()
+        f_ov = next(x for x in rev_ov["findings"] if x["id"] == first_finding_id)
+        assert f_ov["effective_status"] == "COMPLIANT"
+
+        undo_ov = client.patch(
+            f"/api/tasks/{task_id}/findings/{first_finding_id}",
+            headers=h_legal,
+            json={"human_review_status": "PENDING"},
+        )
+        assert undo_ov.status_code == 200
+        rev_restored = client.get(f"/api/tasks/{task_id}/review", headers=h_legal).json()
+        f_restored = next(x for x in rev_restored["findings"] if x["id"] == first_finding_id)
+        assert f_restored["human_review_status"] == "PENDING"
+        assert f_restored["effective_status"] == orig_status
 
         # 7. Export native annotated .docx and verify OpenXML comments exist!
         ann_res = client.get(f"/api/tasks/{task_id}/export/annotated-docx", headers=h_legal)
@@ -195,13 +342,7 @@ def test_end_to_end_sample_contract_audit_and_native_docx_comments():
 def test_tech_proposal_sample_audit():
     with TestClient(app) as client:
         h_legal = _auth_headers(client, "legal", "Legal@123")
-        create_res = client.post(
-            "/api/tasks/from-sample",
-            headers=h_legal,
-            json={"sample_key": "tech_proposal", "amount_strategy": "RANGE"},
-        )
-        assert create_res.status_code == 200
-        task_id = create_res.json()["task_id"]
+        task_id = _upload_test_fixture(client, h_legal, "tech_proposal", "RANGE")
 
         conf_res = client.post(f"/api/tasks/{task_id}/confirm-and-audit", headers=h_legal)
         assert conf_res.status_code == 200
@@ -283,6 +424,58 @@ def test_p0_policy_rule_extraction_batch_publish_and_re_audit():
         assert pub_res.status_code == 200
         assert pub_res.json()["published_count"] == ext_data["extracted_count"]
 
+        # 2b. Verify RuleSet update & delete APIs
+        upd_rs = client.put(
+            f"/api/kb/rule-sets/{new_rs_id}",
+            headers=h_legal,
+            json={"name": "AI提炼测试规则集（已改名）", "version": "v1.1", "is_active": False},
+        )
+        assert upd_rs.status_code == 200
+        assert upd_rs.json()["name"] == "AI提炼测试规则集（已改名）"
+        assert upd_rs.json()["is_active"] is False
+
+        del_rs_tmp = client.post(
+            "/api/kb/rule-sets",
+            headers=h_legal,
+            json={"name": "待删除临时清单", "doc_type": "PURCHASE", "party_stance": "PARTY_A"},
+        ).json()["id"]
+        assert client.delete(f"/api/kb/rule-sets/{del_rs_tmp}", headers=h_legal).status_code == 200
+
+        # 2c. Verify DocumentType CRUD (create, list, update with code sync, delete guard & clean delete)
+        dt_list = client.get("/api/kb/doc-types", headers=h_legal)
+        assert dt_list.status_code == 200
+        assert len(dt_list.json()) >= 5
+
+        dt_created = client.post(
+            "/api/kb/doc-types",
+            headers=h_legal,
+            json={"code": "LEASE", "name": "房屋租赁合同", "description": "办公场地租赁", "sort_order": 9},
+        )
+        assert dt_created.status_code == 200
+        dt_id = dt_created.json()["id"]
+
+        lease_rs_id = client.post(
+            "/api/kb/rule-sets",
+            headers=h_legal,
+            json={"name": "租赁合规清单", "doc_type": "LEASE", "party_stance": "PARTY_A"},
+        ).json()["id"]
+
+        # Update doc type code -> cascades to linked RuleSet
+        dt_upd = client.put(
+            f"/api/kb/doc-types/{dt_id}",
+            headers=h_legal,
+            json={"code": "OFFICE_LEASE", "name": "办公租赁合同"},
+        )
+        assert dt_upd.status_code == 200
+        assert dt_upd.json()["code"] == "OFFICE_LEASE"
+        sets_after = client.get("/api/kb/rule-sets", headers=h_legal).json()
+        assert any(s["id"] == lease_rs_id and s["doc_type"] == "OFFICE_LEASE" for s in sets_after)
+
+        # Delete blocked while referenced by RuleSet -> succeeds after RuleSet deleted
+        assert client.delete(f"/api/kb/doc-types/{dt_id}", headers=h_legal).status_code == 400
+        assert client.delete(f"/api/kb/rule-sets/{lease_rs_id}", headers=h_legal).status_code == 200
+        assert client.delete(f"/api/kb/doc-types/{dt_id}", headers=h_legal).status_code == 200
+
         # 3. Verify re-audit endpoint works cleanly on an existing approved task
         tasks = client.get("/api/tasks?page=1&page_size=5", headers=h_legal).json()["items"]
         completed_task = next((t for t in tasks if t["status"] == "COMPLETED"), None)
@@ -331,14 +524,8 @@ def test_phase2_pptx_exports_csv_import_and_rbac_governance():
         h_admin = _auth_headers(client, "admin", "Admin@123")
         h_legal = _auth_headers(client, "legal", "Legal@123")
 
-        # 1. End-to-end PPTX slide deck sample audit
-        create_res = client.post(
-            "/api/tasks/from-sample",
-            headers=h_legal,
-            json={"sample_key": "bidding_pptx", "amount_strategy": "RANGE"},
-        )
-        assert create_res.status_code == 200
-        task_id = create_res.json()["task_id"]
+        # 1. End-to-end PPTX slide deck audit
+        task_id = _upload_test_fixture(client, h_legal, "bidding_pptx", "RANGE")
 
         des = client.get(f"/api/tasks/{task_id}/desensitization", headers=h_legal).json()
         assert any(b["block_type"] == "table" for b in des["blocks"])
@@ -670,11 +857,7 @@ def test_production_rbac_auth_isolation_and_security_controls():
         assert client.get("/api/governance/security-logs", headers=h_legal).status_code == 403
 
         # 4. Strict IDOR protection: BUSINESS cannot access/review/export/delete LEGAL's task
-        legal_task_id = client.post(
-            "/api/tasks/from-sample",
-            headers=h_legal,
-            json={"sample_key": "purchase_contract"},
-        ).json()["task_id"]
+        legal_task_id = _upload_test_fixture(client, h_legal, "purchase_contract")
         assert client.post(f"/api/tasks/{legal_task_id}/confirm-and-audit", headers=h_legal).status_code == 200
 
         assert client.get(f"/api/tasks/{legal_task_id}/desensitization", headers=h_biz).status_code == 403
@@ -684,14 +867,12 @@ def test_production_rbac_auth_isolation_and_security_controls():
         assert client.get(f"/api/tasks/{legal_task_id}/export/findings-csv", headers=h_biz).status_code == 403
         assert client.get(f"/api/tasks/{legal_task_id}/export/report-docx", headers=h_biz).status_code == 403
         assert client.get(f"/api/tasks/{legal_task_id}/export/annotated-docx", headers=h_biz).status_code == 403
+        assert client.get(f"/api/tasks/{legal_task_id}/export/desensitized-docx", headers=h_biz).status_code == 403
+        assert client.get(f"/api/tasks/{legal_task_id}/export/desensitized-txt", headers=h_biz).status_code == 403
         assert client.delete(f"/api/tasks/{legal_task_id}", headers=h_biz).status_code == 403
 
         # BUSINESS CAN create, review, and export their own task
-        biz_task_id = client.post(
-            "/api/tasks/from-sample",
-            headers=h_biz,
-            json={"sample_key": "purchase_contract"},
-        ).json()["task_id"]
+        biz_task_id = _upload_test_fixture(client, h_biz, "purchase_contract")
         assert client.post(f"/api/tasks/{biz_task_id}/confirm-and-audit", headers=h_biz).status_code == 200
         assert client.get(f"/api/tasks/{biz_task_id}/review", headers=h_biz).status_code == 200
         assert client.get(f"/api/tasks/{biz_task_id}/export/findings-csv", headers=h_biz).status_code == 200
@@ -897,16 +1078,8 @@ def test_rbac_role_and_department_crud_and_department_data_scope():
         assert client.get("/api/governance/settings", headers=h_lead).status_code == 403
 
         # Staff creates a task in child_id department; Legal creates a task in another department
-        staff_task_id = client.post(
-            "/api/tasks/from-sample",
-            headers=h_staff,
-            json={"sample_key": "purchase_contract"},
-        ).json()["task_id"]
-        other_dept_task_id = client.post(
-            "/api/tasks/from-sample",
-            headers=h_legal,
-            json={"sample_key": "purchase_contract"},
-        ).json()["task_id"]
+        staff_task_id = _upload_test_fixture(client, h_staff, "purchase_contract")
+        other_dept_task_id = _upload_test_fixture(client, h_legal, "purchase_contract")
 
         # DEPT_LEAD (DEPARTMENT scope) CAN view same-department staff's task, but CANNOT view other department's task!
         assert client.get(f"/api/tasks/{staff_task_id}/desensitization", headers=h_lead).status_code == 200
@@ -927,3 +1100,454 @@ def test_rbac_role_and_department_crud_and_department_data_scope():
         assert client.delete(f"/api/governance/roles/{custom_role_id}", headers=h_admin).status_code == 200
         assert client.delete(f"/api/governance/departments/{child_id}", headers=h_admin).status_code == 200
         assert client.delete(f"/api/governance/departments/{parent_id}", headers=h_admin).status_code == 200
+
+
+def test_legacy_doc_binary_and_disguised_formats_upload_and_audit():
+    # 1. Authentic OLE2 Word 97-2003 binary .doc contract fixture
+    doc_contract = _TEST_DIR / "legacy_contract.doc"
+    write_simple_doc_ole2(
+        doc_contract,
+        [
+            ("title", "2026年度服务器采购协议（老版Word格式）"),
+            ("p", "甲方：星辰智能科技有限公司    法定代表人：张明远    总金额：人民币 2,680,000 元"),
+            ("h1", "第一条 采购清单"),
+            ("table", [["设备名称", "含税小计"], ["GPU 推理服务器", "2,200,000 元"]]),
+            ("h1", "第二条 违约责任与质保期"),
+            ("p", "乙方提供 6 个月免费质保。如甲方逾期付款，甲方违约金最高可达合同总金额的 35%。"),
+            ("h1", "第三条 争议解决"),
+            ("p", "因本合同引起的争议，向乙方所在地人民法院提起诉讼。"),
+        ],
+    )
+
+    # 2. Authentic OLE2 binary .doc policy fixture for KB upload
+    doc_policy = _TEST_DIR / "legacy_policy.doc"
+    write_simple_doc_ole2(
+        doc_policy,
+        [
+            ("h1", "第一章 总则"),
+            ("p", "所有采购合同违约金上限不得超过合同总金额的20%，质保期不得少于12个月。"),
+            ("h1", "第二章 数据安全"),
+            ("p", "涉及敏感业务数据的外包服务必须签署独立保密协议并满足等保三级要求。"),
+        ],
+    )
+
+    with TestClient(app) as client:
+        h_legal = _auth_headers(client, "legal", "Legal@123")
+        sets = client.get("/api/kb/rule-sets", headers=h_legal).json()
+        purchase_rs = next(s for s in sets if s["doc_type"] == "PURCHASE")
+
+        # Upload legacy .doc contract to /api/tasks/upload
+        up_res = client.post(
+            "/api/tasks/upload",
+            headers=h_legal,
+            data={"rule_set_id": purchase_rs["id"], "amount_strategy": "RANGE"},
+            files={"file": ("老版采购合同.doc", doc_contract.read_bytes(), "application/msword")},
+        )
+        assert up_res.status_code == 200, up_res.text
+        task_id = up_res.json()["task_id"]
+
+        des = client.get(f"/api/tasks/{task_id}/desensitization", headers=h_legal).json()
+        assert any(b["block_type"] == "heading" for b in des["blocks"])
+        assert any(b["block_type"] == "table" and "GPU 推理服务器" in b["raw_text"] for b in des["blocks"])
+        assert any("星辰智能科技有限公司" in b["raw_text"] for b in des["blocks"])
+
+        assert client.post(f"/api/tasks/{task_id}/confirm-and-audit", headers=h_legal).status_code == 200
+        rev = client.get(f"/api/tasks/{task_id}/review", headers=h_legal).json()
+        assert rev["task"]["status"] == "COMPLETED"
+        assert rev["task"]["can_export_annotated_docx"] is True
+        assert rev["counts"]["non_compliant"] >= 2
+
+        # Summary .docx, desensitized .docx/.txt, and CSV exports succeed for .doc tasks
+        assert client.get(f"/api/tasks/{task_id}/export/report-docx", headers=h_legal).status_code == 200
+        doc_des_docx = client.get(f"/api/tasks/{task_id}/export/desensitized-docx", headers=h_legal)
+        assert doc_des_docx.status_code == 200
+        tmp_doc_des = _TEST_DIR / "_test_doc_desensitized.docx"
+        tmp_doc_des.write_bytes(doc_des_docx.content)
+        with zipfile.ZipFile(tmp_doc_des, "r") as zf:
+            xml_str = zf.read("word/document.xml").decode("utf-8")
+            assert "星辰智能科技有限公司" not in xml_str
+            assert "GPU 推理服务器" in xml_str
+            assert "35%" in xml_str
+        csv_res = client.get(f"/api/tasks/{task_id}/export/findings-csv", headers=h_legal)
+        assert csv_res.status_code == 200
+        assert "35%" in csv_res.content.decode("utf-8-sig")
+
+        # Upload legacy .doc policy to /api/kb/documents/upload
+        kb_up = client.post(
+            "/api/kb/documents/upload",
+            headers=h_legal,
+            data={"title": "老版采购制度规范", "doc_type": "PURCHASE"},
+            files={"file": ("老版采购制度.doc", doc_policy.read_bytes(), "application/msword")},
+        )
+        assert kb_up.status_code == 200, kb_up.text
+        assert kb_up.json()["chunk_count"] >= 2
+
+    # 3. Disguised HTML-as-.doc (common Chinese OA export)
+    html_doc = _TEST_DIR / "oa_export.doc"
+    html_doc.write_text(
+        "<html><body><h1>第一条 付款条件</h1><p>甲方验收合格后45个工作日内付款。</p>"
+        "<table><tr><th>项目</th><th>金额</th></tr><tr><td>研发服务</td><td>500000元</td></tr></table>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    parsed_html = parse_document(html_doc)
+    assert any(b.block_type == "heading" and "第一条 付款条件" in b.raw_text for b in parsed_html.blocks)
+    assert any(b.block_type == "table" and "研发服务 | 500000元" in b.raw_text for b in parsed_html.blocks)
+
+    # 4. Disguised GBK RTF-as-.doc (consecutive \'xx hex bytes for Chinese + \uN Unicode)
+    rtf_doc = _TEST_DIR / "legacy_rtf.doc"
+    gbk_hex = "".join(f"\\'{b:02x}" for b in "违约金不得超过合同总额的20%".encode("gb18030"))
+    rtf_doc.write_bytes(
+        (
+            "{\\rtf1\\ansi\\ansicpg936{\\fonttbl{\\f0 SimSun;}}\\uc1 "
+            "\\u31532?\\u19968?\\u26465? " + gbk_hex + "\\par}"
+        ).encode("ascii")
+    )
+    parsed_rtf = parse_document(rtf_doc)
+    joined_rtf = "\n".join(b.raw_text for b in parsed_rtf.blocks)
+    assert "第一条" in joined_rtf
+    assert "违约金不得超过合同总额的20%" in joined_rtf
+
+
+def test_desensitized_export_preserves_fonts_namespaces_and_native_formats():
+    from app.services.docx_xml import create_desensitized_docx
+
+    # 1. Realistic WPS/Word .docx with 10+ XML namespaces, mc:Ignorable, custom fonts (FangSong/SimSun),
+    # split <w:r><w:t> runs, header, nested textbox (<w:txbxContent>), and self-referencing placeholder!
+    styled_docx = _TEST_DIR / "styled_wps_contract.docx"
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:document xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" '
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+        'xmlns:wpsCustomData="http://www.wps.cn/officeDocument/2013/wpsCustomData" '
+        'mc:Ignorable="w14">\n'
+        '  <w:body>\n'
+        '    <w:p w14:paraId="1234ABCD">\n'
+        '      <w:pPr><w:ind w:firstLine="480"/><w:spacing w:line="560" w:lineRule="exact"/></w:pPr>\n'
+        '      <w:r><w:rPr><w:rFonts w:eastAsia="仿宋_GB2312"/><w:b/><w:sz w:val="32"/></w:rPr><w:t>甲方：</w:t></w:r>\n'
+        '      <w:r><w:rPr><w:rFonts w:eastAsia="仿宋_GB2312"/><w:color w:val="1D4ED8"/><w:sz w:val="32"/></w:rPr><w:t>星辰智能</w:t></w:r>\n'
+        '      <w:r><w:rPr><w:rFonts w:eastAsia="仿宋_GB2312"/><w:color w:val="1D4ED8"/><w:sz w:val="32"/></w:rPr><w:t>科技有限公司</w:t></w:r>\n'
+        '      <w:r><w:rPr><w:rFonts w:eastAsia="仿宋_GB2312"/><w:sz w:val="32"/></w:rPr><w:t>（含税金额 &amp; 违约金上限 20%）</w:t></w:r>\n'
+        '    </w:p>\n'
+        '    <w:p>\n'
+        '      <w:r><w:t>正文外层</w:t></w:r>\n'
+        '      <w:txbxContent><w:p><w:r><w:rPr><w:rFonts w:eastAsia="楷体"/></w:rPr><w:t>文本框：星辰智能科技有限公司</w:t></w:r></w:p></w:txbxContent>\n'
+        '    </w:p>\n'
+        '  </w:body>\n'
+        '</w:document>'
+    ).encode("utf-8")
+    header_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:sz w:val="18"/></w:rPr>'
+        '<w:t>页眉机密：星辰智能科技有限公司内部合同</w:t></w:r></w:p></w:hdr>'
+    ).encode("utf-8")
+    font_table_xml = b'<?xml version="1.0" encoding="UTF-8"?><w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:font w:name="SimSun"/></w:fonts>'
+    styles_xml = b'<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'
+
+    with zipfile.ZipFile(styled_docx, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", b'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+        zf.writestr("word/document.xml", doc_xml)
+        zf.writestr("word/header1.xml", header_xml)
+        zf.writestr("word/fontTable.xml", font_table_xml)
+        zf.writestr("word/styles.xml", styles_xml)
+
+    out_docx = _TEST_DIR / "styled_wps_contract_desensitized.docx"
+    # Note: include a self-referencing replacement ("公司" -> "[自定义公司_1]") to prove zero infinite loops!
+    create_desensitized_docx(
+        styled_docx,
+        out_docx,
+        [
+            ("星辰智能科技有限公司", "[主合同方_A]"),
+            ("公司", "[自定义公司_1]"),
+        ],
+    )
+
+    with zipfile.ZipFile(out_docx, "r") as zf:
+        out_doc_str = zf.read("word/document.xml").decode("utf-8")
+        out_hdr_str = zf.read("word/header1.xml").decode("utf-8")
+        # 100% preserved XML namespaces, mc:Ignorable, WPS custom data, fonts, colors, spacing, and XML entities
+        assert 'xmlns:wpsCustomData="http://www.wps.cn/officeDocument/2013/wpsCustomData"' in out_doc_str
+        assert 'mc:Ignorable="w14"' in out_doc_str
+        assert "ns0:" not in out_doc_str
+        assert 'w:eastAsia="仿宋_GB2312"' in out_doc_str
+        assert 'w:color w:val="1D4ED8"' in out_doc_str
+        assert '<w:ind w:firstLine="480"/><w:spacing w:line="560" w:lineRule="exact"/>' in out_doc_str
+        assert 'w:eastAsia="楷体"' in out_doc_str
+        assert "&amp;" in out_doc_str
+        assert zf.read("word/fontTable.xml") == font_table_xml
+        assert zf.read("word/styles.xml") == styles_xml
+        # Sensitive org completely replaced across split runs, nested textbox, AND header
+        assert "星辰智能" not in out_doc_str
+        assert "科技有限公司" not in out_doc_str
+        assert "[主合同方_A]" in out_doc_str
+        assert "文本框：[主合同方_A]" in out_doc_str
+        assert "星辰智能科技有限公司" not in out_hdr_str
+        assert "页眉机密：[主合同方_A]内部合同" in out_hdr_str
+
+    # 2. End-to-end native-format desensitized export for .pptx and .xlsx via /export/desensitized
+    with TestClient(app) as client:
+        h_legal = _auth_headers(client, "legal", "Legal@123")
+        sets = client.get("/api/kb/rule-sets", headers=h_legal).json()
+        rs_id = sets[0]["id"]
+
+        # 2a. PPTX native desensitized export keeps .pptx format & slide XML
+        pptx_task_id = _upload_test_fixture(client, h_legal, "bidding_pptx", "RANGE")
+        pptx_res = client.get(f"/api/tasks/{pptx_task_id}/export/desensitized", headers=h_legal)
+        assert pptx_res.status_code == 200
+        assert pptx_res.headers.get("x-format-preserved") == "true"
+        assert ".pptx" in pptx_res.headers.get("content-disposition", "")
+        tmp_pptx = _TEST_DIR / "_test_desensitized.pptx"
+        tmp_pptx.write_bytes(pptx_res.content)
+        with zipfile.ZipFile(tmp_pptx, "r") as zf:
+            slide_xml = "\n".join(
+                zf.read(n).decode("utf-8") for n in zf.namelist() if n.startswith("ppt/slides/slide")
+            )
+            assert "星辰智能科技有限公司" not in slide_xml
+            assert "AGPL-3.0" in slide_xml
+
+        # 2b. XLSX native desensitized export keeps .xlsx format & sheet XML
+        xlsx_src = _TEST_DIR / "native_export_sample.xlsx"
+        write_simple_xlsx(
+            xlsx_src,
+            [
+                (
+                    "合作清单",
+                    [
+                        ["合作主体", "联系人", "备注"],
+                        ["星辰智能科技有限公司", "张明远", "违约金上限20%"],
+                    ],
+                )
+            ],
+        )
+        up_x = client.post(
+            "/api/tasks/upload",
+            headers=h_legal,
+            data={"rule_set_id": rs_id, "amount_strategy": "RANGE"},
+            files={
+                "file": (
+                    "合作主体清单.xlsx",
+                    xlsx_src.read_bytes(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert up_x.status_code == 200
+        x_tid = up_x.json()["task_id"]
+        x_res = client.get(f"/api/tasks/{x_tid}/export/desensitized", headers=h_legal)
+        assert x_res.status_code == 200
+        assert x_res.headers.get("x-format-preserved") == "true"
+        assert ".xlsx" in x_res.headers.get("content-disposition", "")
+        tmp_xlsx = _TEST_DIR / "_test_desensitized.xlsx"
+        tmp_xlsx.write_bytes(x_res.content)
+        with zipfile.ZipFile(tmp_xlsx, "r") as zf:
+            all_x_xml = "\n".join(
+                zf.read(n).decode("utf-8")
+                for n in zf.namelist()
+                if n == "xl/sharedStrings.xml" or n.startswith("xl/worksheets/sheet")
+            )
+            assert "星辰智能科技有限公司" not in all_x_xml
+            assert "违约金上限20%" in all_x_xml
+
+
+def test_smart_org_detection_natural_placeholders_and_header_desensitization():
+    # 1. Smart multi-strategy company recognition + natural replacements + lossless restoration
+    texts = [
+        "本协议由甲方北京星辰物业服务有限公司（以下简称“星辰物业”）与乙方深圳云帆信息技术股份有限公司签订。",
+        "项目服务方：万科物业；建设单位：中建三局一公司；外方顾问：Microsoft Corporation。",
+        "开户银行：中国工商银行股份有限公司北京海淀支行，法律顾问：北京金杜律师事务所（特殊普通合伙）。",
+        "联系人：张明远，手机：13800138999，座机：010-88886666，邮箱：zhang@startech.cn，银行账号：7559123456789012345。",
+        "星辰物业承诺本公司不得将业务转包给第三方公司或保险公司，争议由人民法院管辖。",
+    ]
+    masked, entities, mapping = detect_and_mask_blocks(texts, amount_strategy="RANGE")
+    joined = "\n".join(masked)
+    orig_set = {e.original for e in entities}
+
+    # All real companies, branches, aliases, and English orgs MUST be detected cleanly (without leading verbs/roles!)
+    assert "北京星辰物业服务有限公司" in orig_set
+    assert "深圳云帆信息技术股份有限公司" in orig_set
+    assert "星辰物业" in orig_set
+    assert "万科物业" in orig_set
+    assert "中建三局一公司" in orig_set
+    assert "Microsoft Corporation" in orig_set
+    assert "中国工商银行股份有限公司北京海淀支行" in orig_set
+    assert "北京金杜律师事务所（特殊普通合伙）" in orig_set
+
+    # Generic terms MUST NOT be falsely masked
+    assert "本公司" in joined
+    assert "第三方公司" in joined
+    assert "保险公司" in joined
+    assert "人民法院" in joined
+
+    # Natural replacements (exact suffix-aligned: 某公司 / 某集团 / 某园区 / 某银行 / 某事务所)
+    assert "[甲方_" not in joined
+    assert "[人员_" not in joined
+    assert "[联系方式_" not in joined
+    assert "张某" in joined
+    assert "138****8999" in joined
+    assert "010-****6666" in joined
+    assert "7559***********2345" in joined
+    assert "某公司" in joined
+    assert "某银行" in joined
+    assert "某事务所" in joined
+
+    # Alias "星辰物业" reuses the exact same placeholder as its full name for reading coherence
+    ent_by_orig = {e.original: e for e in entities}
+    assert ent_by_orig["星辰物业"].placeholder == ent_by_orig["北京星辰物业服务有限公司"].placeholder
+
+    # Non-alias sentences restore 100% identically; aliased sentences restore cleanly to canonical full org name
+    assert restore_text(masked[1], mapping) == texts[1]
+    assert restore_text(masked[2], mapping) == texts[2]
+    assert restore_text(masked[3], mapping) == texts[3]
+    assert "北京星辰物业服务有限公司" in restore_text(masked[0], mapping)
+
+    # 1b. Brand segmentation ("祥龙"), exact 某公司/某集团/某园区 reuse, and zero over-masking of subsidiaries & depts
+    xl_blocks = [
+        ("header", "北京祥龙资产经营有限责任公司   财务管理制度"),
+        ("paragraph", "一、本制度适用于祥龙集团及其所属全资子公司、控股子公司、参股子公司和二级子公司。"),
+        ("paragraph", "二、财务部、法务部、审计部、人力资源部、招标采购部应当严格履行审批职责。"),
+        ("paragraph", "三、北京祥龙资产经营有限责任公司（以下简称“祥龙资产”）委托北京星辰物业管理有限公司负责祥龙物流园区的日常运维。"),
+        ("paragraph", "四、祥龙资产经营有限责任公司应定期向北京祥龙集团财务部汇报祥龙物流园区及祥龙博瑞的经营数据。"),
+        ("paragraph", "五、祥龙所属企业及祥龙财务部不得擅自对外披露祥龙OA系统数据。"),
+    ]
+    xl_masked, xl_ents, _ = detect_and_mask_blocks(
+        [t for _, t in xl_blocks],
+        block_types=[bt for bt, _ in xl_blocks],
+    )
+    xl_joined = "\n".join(xl_masked)
+    xl_map = {e.original: e.placeholder for e in xl_ents}
+
+    # Zero leakage of "祥龙" anywhere (header + body)
+    assert "祥龙" not in xl_joined
+    # Exact suffix-aligned labels & reuse across variants/aliases (no unnecessary A/B on single group/park!)
+    assert xl_map["祥龙集团"] == "某集团"
+    assert xl_map["北京祥龙集团"] == "某集团"
+    assert xl_map["祥龙物流园区"] == "某园区"
+    assert xl_map["北京祥龙资产经营有限责任公司"] == xl_map["祥龙资产经营有限责任公司"]
+    assert xl_map["北京祥龙资产经营有限责任公司"] == xl_map["祥龙资产"]
+    assert xl_map["北京祥龙资产经营有限责任公司"].startswith("某公司")
+    # Corporate subsidiaries & internal departments MUST stay unmasked!
+    for keep in ("全资子公司", "控股子公司", "参股子公司", "二级子公司", "财务部", "法务部", "审计部", "人力资源部", "招标采购部"):
+        assert keep in xl_joined
+    # Header uses same placeholder as body & keeps generic policy title intact
+    assert xl_masked[0].startswith(xl_map["北京祥龙资产经营有限责任公司"])
+    assert "财务管理制度" in xl_masked[0]
+
+    # 1c. Non-noun / verb / conjunction phrases before 园区 / 集团 / 公司 MUST NEVER be masked!
+    prose_traps = [
+        "同时园区度过招商期与过渡期，相关收益纳入集团统一核算管理。",
+        "依托集团优势资源，推动智慧园区、老旧园区、重点园区和示范园区转型升级。",
+        "财务部负责监督管理园区和上报集团的各项经营指标，严禁平台公司、项目公司违规担保。",
+    ]
+    trap_masked, trap_ents, _ = detect_and_mask_blocks(prose_traps)
+    assert trap_ents == [], f"Unexpected false-positive entities: {[e.original for e in trap_ents]}"
+    assert trap_masked == prose_traps
+
+    # 2. End-to-end .docx header parsing, auto-detection, inline placeholder edit, and lossless export
+    hdr_docx = _TEST_DIR / "contract_with_header.docx"
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body>'
+        '<w:p><w:r><w:t>甲方：北京星辰物业服务有限公司，付款周期45个工作日。</w:t></w:r></w:p>'
+        '</w:body></w:document>'
+    ).encode("utf-8")
+    header_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/></w:rPr>'
+        '<w:t>星辰集团招标采购部专用文件</w:t></w:r>'
+        '<w:r><w:tab/></w:r>'
+        '<w:r><w:t>北京星辰物业服务有限公司</w:t></w:r></w:p></w:hdr>'
+    ).encode("utf-8")
+    footer_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:p><w:r><w:t>第 1 页 共 5 页</w:t></w:r></w:p></w:ftr>'
+    ).encode("utf-8")
+
+    with zipfile.ZipFile(hdr_docx, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", b'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+        zf.writestr("word/document.xml", doc_xml)
+        zf.writestr("word/header1.xml", header_xml)
+        zf.writestr("word/footer1.xml", footer_xml)
+
+    with TestClient(app) as client:
+        h_legal = _auth_headers(client, "legal", "Legal@123")
+        sets = client.get("/api/kb/rule-sets", headers=h_legal).json()
+        rs_id = sets[0]["id"]
+
+        up = client.post(
+            "/api/tasks/upload",
+            headers=h_legal,
+            data={"rule_set_id": rs_id, "amount_strategy": "RANGE"},
+            files={
+                "file": (
+                    "带页眉采购合同.docx",
+                    hdr_docx.read_bytes(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert up.status_code == 200, up.text
+        tid = up.json()["task_id"]
+
+        des = client.get(f"/api/tasks/{tid}/desensitization", headers=h_legal).json()
+        hdr_blocks = [b for b in des["blocks"] if b["block_type"] == "header"]
+        assert len(hdr_blocks) >= 1
+        assert "星辰集团招标采购部专用文件" not in hdr_blocks[0]["desensitized_text"]
+        assert "北京星辰物业服务有限公司" not in hdr_blocks[0]["desensitized_text"]
+        # Pure page number in footer should NOT be treated as sensitive entity
+        assert not any("第 1 页" in e["original"] for e in des["entities"])
+
+        # Export native desensitized docx and verify header1.xml is completely desensitized with font preserved
+        exp = client.get(f"/api/tasks/{tid}/export/desensitized", headers=h_legal)
+        assert exp.status_code == 200
+        assert exp.headers.get("x-format-preserved") == "true"
+        out_p = _TEST_DIR / "_test_header_desensitized.docx"
+        out_p.write_bytes(exp.content)
+        with zipfile.ZipFile(out_p, "r") as zf:
+            out_hdr = zf.read("word/header1.xml").decode("utf-8")
+            assert "星辰集团招标采购部专用文件" not in out_hdr
+            assert "北京星辰物业服务有限公司" not in out_hdr
+            assert 'w:eastAsia="宋体"' in out_hdr
+
+
+def test_clean_internal_block_tags_replaces_with_sections_or_strips():
+    from app.services.report_exporter import clean_internal_block_tags
+
+    tag_map = {
+        "B001": "",
+        "B003": "第三条 付款方式",
+        "B004": "第三条 付款方式",
+        "B007": "第六条 违约责任",
+    }
+
+    # 1. Maps B00x to real section titles and deduplicates repeated sections
+    s1 = clean_internal_block_tags("在 [B003] 段中约定账期过长（见 B003、B004），且 B007 未设违约上限。", tag_map)
+    assert "B003" not in s1 and "B004" not in s1 and "B007" not in s1
+    assert "「第三条 付款方式」" in s1
+    assert "「第六条 违约责任」" in s1
+
+    # 2. Cleanly removes parenthetical citations when no meaningful section title exists
+    s2 = clean_internal_block_tags("合同正文未明确保密期限（详见 B001 段）。", tag_map)
+    assert "B001" not in s2
+    assert s2 == "合同正文未明确保密期限。"
+
+    # 3. Strips anchor prefix from quoted text without altering original wording
+    q = clean_internal_block_tags("[B003] (章节: 第三条 付款方式) 验收合格后45个工作日内付款。", tag_map, is_quote=True)
+    assert q == "验收合格后45个工作日内付款。"
+
+    # 4. Handles adjacent bracket tags, table connectors, range typos ([B059]-[062]), and stray [List]/[Table] markers
+    s4 = clean_internal_block_tags(
+        "预算指标汇总（见[B007][B054]及表[B009][B013]），其中[B059]-[062]列示投资安排，并与[List]固定资产清单对应。",
+        {"B007": "一、预算指标", "B054": "", "B009": "", "B013": "", "B059": "三、固定资产投资", "B062": "三、固定资产投资"},
+    )
+    assert "[B" not in s4 and "[062]" not in s4 and "[List]" not in s4
+    assert "「一、预算指标」" in s4
+    assert "「三、固定资产投资」" in s4
+    assert "并与固定资产清单对应" in s4

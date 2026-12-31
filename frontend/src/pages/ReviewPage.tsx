@@ -21,13 +21,15 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Undo2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
-import type { AuditFinding, ReviewWorkspaceData } from '../types';
+import type { AuditFinding, DocTypeItem, ReviewWorkspaceData } from '../types';
 
 interface ReviewPageProps {
   taskId: string;
+  docTypes?: DocTypeItem[];
   onBack: () => void;
   onReAuditStarted?: (taskId: string) => void;
 }
@@ -224,7 +226,8 @@ function ConfidenceBadge({ finding }: { finding: AuditFinding }) {
   );
 }
 
-export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps) {
+export function ReviewPage({ taskId, docTypes = [], onBack, onReAuditStarted }: ReviewPageProps) {
+  const docTypeName = (code: string) => docTypes.find((d) => d.code === code)?.name || code;
   const { notify, confirm } = useFeedback();
   const [data, setData] = useState<ReviewWorkspaceData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -404,7 +407,7 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
 
   const handleAction = async (
     f: AuditFinding,
-    status: 'ACCEPTED' | 'OVERRIDDEN' | 'FALSE_POSITIVE',
+    status: 'ACCEPTED' | 'OVERRIDDEN' | 'FALSE_POSITIVE' | 'PENDING',
     overrideStatus?: string,
     notes = '',
     saveException = false
@@ -419,7 +422,7 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
       if (!ok) return;
     }
     try {
-      await api.updateFindingReview(taskId, f.id, {
+      const res = await api.updateFindingReview(taskId, f.id, {
         human_review_status: status,
         human_override_status: overrideStatus,
         human_notes: notes,
@@ -435,6 +438,14 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
           'success',
           '已标记为误报',
           saveException ? '已同步沉淀至知识库「已沉淀例外案例」' : undefined
+        );
+      } else if (status === 'PENDING') {
+        notify(
+          'info',
+          '已撤销人工复核',
+          res.removed_exception
+            ? '已恢复 AI 原始结论，并同步撤回已沉淀的例外案例'
+            : '已恢复 AI 原始审查结论'
         );
       }
     } catch (err) {
@@ -471,8 +482,27 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
               <h1 className="text-sm font-bold text-slate-900 truncate max-w-md">
                 {data.task.file_name}
               </h1>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
-                {data.task.doc_type} · {data.task.party_stance}
+              <span
+                className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium max-w-xs truncate"
+                title={
+                  data.task.rule_sets && data.task.rule_sets.length > 0
+                    ? data.task.rule_sets.map((rs) => rs.name).join(' / ')
+                    : `${docTypeName(data.task.doc_type)} · ${data.task.party_stance}`
+                }
+              >
+                {data.task.rule_sets && data.task.rule_sets.length > 0
+                  ? `${data.task.rule_sets[0].name.replace(/\s*·\s*合规义务清单$/, '')}${
+                      data.task.rule_sets.length > 1 ? ` +${data.task.rule_sets.length - 1}` : ''
+                    } · ${
+                      ({ PARTY_A: '我方甲方', PARTY_B: '我方乙方', NEUTRAL: '中立审查' } as Record<string, string>)[
+                        data.task.party_stance
+                      ] || data.task.party_stance
+                    }`
+                  : `${docTypeName(data.task.doc_type)} · ${
+                      ({ PARTY_A: '我方甲方', PARTY_B: '我方乙方', NEUTRAL: '中立审查' } as Record<string, string>)[
+                        data.task.party_stance
+                      ] || data.task.party_stance
+                    }`}
               </span>
               {data.task.used_demo_mode && (
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
@@ -538,21 +568,52 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
             Excel 台账
           </a>
           <a
+            href={`/api/tasks/${taskId}/export/desensitized`}
+            onClick={() => notify('info', '正在按原字体排版无损生成脱敏文件...')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-medium"
+          >
+            <Download className="w-3.5 h-3.5" />
+            脱敏原格式
+          </a>
+          <a
             href={`/api/tasks/${taskId}/export/report-docx`}
+            title="独立的合规审查汇总报告（纯表格与结论，不含原稿批注）"
             onClick={() => notify('info', '正在生成并下载汇总报告 Word...')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
           >
             <Download className="w-3.5 h-3.5" />
-            汇总 Word
+            汇总报告 Word
           </a>
+          {data.task.can_export_annotated_docx &&
+            data.findings.some(
+              (f) => f.human_review_status === 'ACCEPTED' && f.effective_status !== 'COMPLIANT'
+            ) && (
+              <a
+                href={`/api/tasks/${taskId}/export/annotated-docx?scope=accepted`}
+                title="仅将已点击「采纳建议」的审查意见以 Word 原生批注回写至原稿"
+                onClick={() => notify('info', '正在生成并下载仅含已采纳意见的原生批注 Word...')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-semibold"
+              >
+                <Download className="w-3.5 h-3.5" />
+                已采纳批注 Word (
+                {
+                  data.findings.filter(
+                    (f) =>
+                      f.human_review_status === 'ACCEPTED' && f.effective_status !== 'COMPLIANT'
+                  ).length
+                }
+                )
+              </a>
+            )}
           {data.task.can_export_annotated_docx && (
             <a
               href={`/api/tasks/${taskId}/export/annotated-docx`}
-              onClick={() => notify('info', '正在生成并下载带原生批注的原合同 Word...')}
+              title="将全部未标误报的风险意见以 Word 原生批注回写至原稿"
+              onClick={() => notify('info', '正在生成并下载带原生批注的原稿 Word...')}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
             >
               <Download className="w-3.5 h-3.5" />
-              带原生批注 Word
+              原稿带批注 Word
             </a>
           )}
         </div>
@@ -864,6 +925,11 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
                             已采纳
                           </span>
                         )}
+                        {f.human_review_status === 'OVERRIDDEN' && (
+                          <span className="px-2 py-0.5 rounded text-[10px] bg-blue-100 text-blue-800 font-medium">
+                            已改判合规
+                          </span>
+                        )}
                       </div>
                       <ConfidenceBadge finding={f} />
                     </div>
@@ -965,15 +1031,30 @@ export function ReviewPage({ taskId, onBack, onReAuditStarted }: ReviewPageProps
                         className="flex items-center gap-1.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {f.effective_status !== 'COMPLIANT' && (
+                        {f.human_review_status !== 'PENDING' && (
+                          <button
+                            onClick={() => handleAction(f, 'PENDING')}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200"
+                          >
+                            <Undo2 className="w-3 h-3" />
+                            {f.human_review_status === 'ACCEPTED'
+                              ? '撤销采纳'
+                              : f.human_review_status === 'OVERRIDDEN'
+                              ? '撤销改判'
+                              : '撤销误报'}
+                          </button>
+                        )}
+                        {f.effective_status !== 'COMPLIANT' && !isFP && (
                           <>
-                            <button
-                              onClick={() => handleAction(f, 'ACCEPTED')}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200"
-                            >
-                              <Check className="w-3 h-3" />
-                              采纳建议
-                            </button>
+                            {f.human_review_status !== 'ACCEPTED' && (
+                              <button
+                                onClick={() => handleAction(f, 'ACCEPTED')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200"
+                              >
+                                <Check className="w-3 h-3" />
+                                采纳建议
+                              </button>
+                            )}
                             <button
                               onClick={() => handleAction(f, 'OVERRIDDEN', 'COMPLIANT', '人工复核改判为合规')}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-slate-100 text-slate-700 hover:bg-slate-200"

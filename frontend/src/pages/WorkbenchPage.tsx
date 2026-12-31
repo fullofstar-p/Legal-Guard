@@ -17,11 +17,12 @@ import {
 import { api } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import { Pagination } from '../components/Pagination';
-import type { DashboardData, RuleSet, TaskListItem } from '../types';
+import type { DashboardData, DocTypeItem, RuleSet, TaskListItem } from '../types';
 
 interface WorkbenchPageProps {
   dashboard: DashboardData | null;
   ruleSets: RuleSet[];
+  docTypes?: DocTypeItem[];
   onRefresh: () => void;
   onOpenDesensitization: (taskId: string) => void;
   onOpenReview: (taskId: string) => void;
@@ -44,10 +45,13 @@ const STANCE_LABEL: Record<string, string> = {
 export function WorkbenchPage({
   dashboard,
   ruleSets,
+  docTypes = [],
   onRefresh,
   onOpenDesensitization,
   onOpenReview,
 }: WorkbenchPageProps) {
+  const docTypeLabel = (code: string) =>
+    docTypes.find((d) => d.code === code)?.name || DOC_TYPE_LABEL[code] || code;
   const { notify, confirm } = useFeedback();
   const [tasks, setTasks] = useState<TaskListItem[]>([]);
   const [page, setPage] = useState(1);
@@ -62,15 +66,17 @@ export function WorkbenchPage({
   const [amountStrategy, setAmountStrategy] = useState<'RANGE' | 'STRICT' | 'KEEP'>('RANGE');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [sampleLoading, setSampleLoading] = useState<string | null>(null);
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const activeRuleSets = ruleSets.filter((r) => r.is_active);
+  const selectableRuleSets = activeRuleSets.length > 0 ? activeRuleSets : ruleSets;
+
   useEffect(() => {
-    if (ruleSets.length > 0 && selectedRuleSetIds.length === 0) {
-      setSelectedRuleSetIds([ruleSets[0].id]);
+    if (selectableRuleSets.length > 0 && selectedRuleSetIds.length === 0) {
+      setSelectedRuleSetIds([selectableRuleSets[0].id]);
     }
-  }, [ruleSets, selectedRuleSetIds.length]);
+  }, [selectableRuleSets, selectedRuleSetIds.length]);
 
   const toggleRuleSetSelection = (id: string) => {
     setSelectedRuleSetIds((prev) => {
@@ -107,7 +113,7 @@ export function WorkbenchPage({
 
   const handleUploadSubmit = async () => {
     if (!selectedFile) {
-      setError('请先选择需要审查的合同或方案文件（.docx / .pptx / .xlsx / .pdf / .txt / .md）');
+      setError('请先选择需要审查的合同或方案文件（.doc / .docx / .pptx / .xlsx / .pdf / .txt / .md）');
       notify('warning', '请先选择待审文件');
       return;
     }
@@ -130,23 +136,6 @@ export function WorkbenchPage({
       notify('error', '文档上传解析失败', msg);
     } finally {
       setUploading(false);
-    }
-  };
-
-  const handleRunSample = async (sampleKey: string, sampleTitle: string) => {
-    setError('');
-    setSampleLoading(sampleKey);
-    try {
-      const res = await api.createFromSample(sampleKey, undefined, amountStrategy);
-      notify('success', '演示样本已载入并完成本地脱敏', `《${sampleTitle}》已进入脱敏放行网关`);
-      onRefresh();
-      onOpenDesensitization(res.task_id);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '载入样本失败';
-      setError(msg);
-      notify('error', '载入样本失败', msg);
-    } finally {
-      setSampleLoading(null);
     }
   };
 
@@ -260,7 +249,7 @@ export function WorkbenchPage({
             <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs">
               <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0" />
               <span>
-                当前为<strong>本地演示模式</strong>（无法推理自定义 Excel 规则）· 请在「系统与模型设置」接入免费智谱 glm-4-flash 或本地 Ollama
+                当前为<strong>本地演示模式</strong>（无法推理自定义 Excel 规则）· 请在「模型与向量网关」接入免费智谱 glm-4.7-flash 或本地 Ollama
               </span>
             </div>
           )}
@@ -318,24 +307,23 @@ export function WorkbenchPage({
         </div>
       </div>
 
-      {/* Main Upload + Quick Sample Row */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        {/* Upload & Configuration Card */}
-        <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-900">新建合规审查任务</h2>
-            <span className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-              本地解析 · 原件不出内网
-            </span>
+      {/* Main Upload & Configuration Card */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-semibold text-slate-900">新建合规审查任务</h2>
+          <span className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+            本地解析 · 原件不出内网
+          </span>
+        </div>
+
+        {error && (
+          <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
           </div>
+        )}
 
-          {error && (
-            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
           {/* Drag-and-drop file box */}
           <div
             onClick={() => fileInputRef.current?.click()}
@@ -345,7 +333,7 @@ export function WorkbenchPage({
               const f = e.dataTransfer.files?.[0];
               if (f) setSelectedFile(f);
             }}
-            className={`border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-colors ${
+            className={`lg:col-span-5 border-2 border-dashed rounded-xl p-6 flex flex-col items-center justify-center text-center cursor-pointer transition-colors ${
               selectedFile
                 ? 'border-blue-400 bg-blue-50/40'
                 : 'border-slate-300 hover:border-blue-400 hover:bg-slate-50'
@@ -354,17 +342,17 @@ export function WorkbenchPage({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".docx,.pptx,.xlsx,.pdf,.txt,.md"
+              accept=".doc,.docx,.pptx,.xlsx,.pdf,.txt,.md"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) setSelectedFile(f);
               }}
             />
-            <UploadCloud className="w-8 h-8 text-blue-600 mx-auto mb-2" />
+            <UploadCloud className="w-9 h-9 text-blue-600 mx-auto mb-2.5" />
             {selectedFile ? (
               <div>
-                <div className="text-sm font-semibold text-slate-900">{selectedFile.name}</div>
+                <div className="text-sm font-semibold text-slate-900 break-all">{selectedFile.name}</div>
                 <div className="text-xs text-slate-500 mt-1">
                   {(selectedFile.size / 1024).toFixed(1)} KB · 点击重新选择文件
                 </div>
@@ -374,10 +362,10 @@ export function WorkbenchPage({
                 <div className="text-sm font-medium text-slate-800">
                   点击或拖拽合同 / 方案文件到此处上传
                 </div>
-                <div className="text-xs text-slate-500 mt-1">
-                  支持 <code className="text-slate-700">.docx</code>（原生批注回写）、
+                <div className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                  支持 <code className="text-slate-700">.doc / .docx</code>（.docx 支持原生批注回写）、
                   <code className="text-slate-700">.pptx</code>（幻灯片方案）、
-                  <code className="text-slate-700">.xlsx</code>（多表方案/清单）、
+                  <code className="text-slate-700">.xlsx</code>（多表清单）、
                   <code className="text-slate-700">.pdf</code>（{dashboard?.ocr_capabilities?.scanned_pdf_ready ? 'RapidOCR 就绪' : '文字型/Docker OCR'}）、
                   <code className="text-slate-700">.txt/.md</code>
                 </div>
@@ -385,31 +373,31 @@ export function WorkbenchPage({
             )}
           </div>
 
-          {/* Multi-RuleSet Selector & Amount Strategy */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Right: Multi-RuleSet Selector & Amount Strategy */}
+          <div className="lg:col-span-7 flex flex-col justify-between gap-4">
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="text-xs font-medium text-slate-700">
                   适用合规规则集（支持多选业务领域，已选 {selectedRuleSetIds.length} 个 · 共 {totalSelectedRules} 条）
                 </label>
-                {ruleSets.length > 1 && (
+                {selectableRuleSets.length > 1 && (
                   <button
                     type="button"
                     onClick={() =>
                       setSelectedRuleSetIds(
-                        selectedRuleSetIds.length === ruleSets.length
-                          ? [ruleSets[0].id]
-                          : ruleSets.map((r) => r.id)
+                        selectedRuleSetIds.length === selectableRuleSets.length
+                          ? [selectableRuleSets[0].id]
+                          : selectableRuleSets.map((r) => r.id)
                       )
                     }
                     className="text-[11px] text-blue-600 hover:underline"
                   >
-                    {selectedRuleSetIds.length === ruleSets.length ? '仅选首项' : '全选领域'}
+                    {selectedRuleSetIds.length === selectableRuleSets.length ? '仅选首项' : '全选领域'}
                   </button>
                 )}
               </div>
-              <div className="max-h-32 overflow-y-auto rounded-lg border border-slate-300 bg-slate-50/50 p-2 space-y-1">
-                {ruleSets.map((rs) => {
+              <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-300 bg-slate-50/50 p-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {selectableRuleSets.map((rs) => {
                   const checked = selectedRuleSetIds.includes(rs.id);
                   return (
                     <label
@@ -437,104 +425,57 @@ export function WorkbenchPage({
                 })}
               </div>
               <p className="text-[11px] text-slate-500 mt-1">
-                从 14-Sheet Excel 导入后可按合同涉及领域组合勾选（规则超 30 条时自动启用语义预筛）。
+                支持按业务领域自由组合勾选（规则超 30 条时自动启用语义预筛）。
               </p>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                合同金额脱敏策略（违约金比例/账期默认保留）
-              </label>
-              <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-lg">
-                {(
-                  [
-                    ['RANGE', '区间化(推荐)'],
-                    ['STRICT', '严格隐藏'],
-                    ['KEEP', '保留原值'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setAmountStrategy(key)}
-                    className={`py-1.5 px-2 rounded-md text-xs font-medium transition-colors ${
-                      amountStrategy === key
-                        ? 'bg-white text-blue-700 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <p className="text-[11px] text-slate-500 mt-1">
-                区间化将精确金额替换为如 <code className="text-slate-700">[金额_约100万-500万区间]</code>，兼顾保密与审批阈值判定。
-              </p>
-            </div>
-          </div>
-
-          <div className="flex justify-end pt-1">
-            <button
-              onClick={handleUploadSubmit}
-              disabled={uploading}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium shadow-sm transition-colors"
-            >
-              {uploading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  正在本地解析与脱敏...
-                </>
-              ) : (
-                <>
-                  开始本地解析与脱敏
-                  <ArrowRight className="w-4 h-4" />
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* One-Click Demo Sample Launcher */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-col">
-          <div className="flex items-center gap-2 mb-1">
-            <Sparkles className="w-4 h-4 text-blue-600" />
-            <h2 className="text-base font-semibold text-slate-900">一键体验内置真实样本</h2>
-          </div>
-          <p className="text-xs text-slate-500 mb-4">
-            系统已预置真实 Word（.docx）样本，含敏感实体、表格、合规条款、红线违约、缺失条款与 RAG 兜底陷阱，零配置即可跑通全链路。
-          </p>
-          <div className="space-y-3 flex-1">
-            {(dashboard?.samples || []).map((sample) => (
-              <div
-                key={sample.key}
-                className="p-3.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-blue-300 transition-colors"
-              >
-                <div className="flex items-start gap-2.5">
-                  <FileText className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-slate-900 truncate">{sample.title}</div>
-                    <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">{sample.desc}</p>
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div className="flex-1 min-w-[260px]">
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  合同金额脱敏策略（违约金比例/账期默认保留）
+                </label>
+                <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-lg">
+                  {(
+                    [
+                      ['RANGE', '区间化(推荐)'],
+                      ['STRICT', '严格隐藏'],
+                      ['KEEP', '保留原值'],
+                    ] as const
+                  ).map(([key, label]) => (
                     <button
-                      onClick={() => handleRunSample(sample.key, sample.title)}
-                      disabled={sampleLoading !== null}
-                      className="mt-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-800"
+                      key={key}
+                      type="button"
+                      onClick={() => setAmountStrategy(key)}
+                      className={`py-1.5 px-2 rounded-md text-xs font-medium transition-colors ${
+                        amountStrategy === key
+                          ? 'bg-white text-blue-700 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
                     >
-                      {sampleLoading === sample.key ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          正在解析样本...
-                        </>
-                      ) : (
-                        <>
-                          载入样本并进入脱敏网关
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </>
-                      )}
+                      {label}
                     </button>
-                  </div>
+                  ))}
                 </div>
               </div>
-            ))}
+
+              <button
+                onClick={handleUploadSubmit}
+                disabled={uploading}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium shadow-sm transition-colors shrink-0"
+              >
+                {uploading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    正在本地解析与脱敏...
+                  </>
+                ) : (
+                  <>
+                    开始本地解析与脱敏
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -604,7 +545,7 @@ export function WorkbenchPage({
           <div className="p-10 text-center text-sm text-slate-400">
             {keyword || statusFilter
               ? '未找到匹配条件的审查任务。'
-              : '暂无审查记录，请上传文档或点击右侧「一键体验内置真实样本」开始首次审查。'}
+              : '暂无审查记录，请在上方上传合同或方案文档开始首次合规审查。'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -620,7 +561,7 @@ export function WorkbenchPage({
                     />
                   </th>
                   <th className="py-3 px-3 font-medium">文档名称</th>
-                  <th className="py-3 px-4 font-medium">类型与立场</th>
+                  <th className="py-3 px-4 font-medium">适用规则集与立场</th>
                   <th className="py-3 px-4 font-medium">当前状态</th>
                   <th className="py-3 px-4 font-medium">风险概览</th>
                   <th className="py-3 px-4 font-medium">创建时间</th>
@@ -655,7 +596,50 @@ export function WorkbenchPage({
                       )}
                     </td>
                     <td className="py-3.5 px-4 text-xs text-slate-600">
-                      {DOC_TYPE_LABEL[t.doc_type] || t.doc_type} · {STANCE_LABEL[t.party_stance] || t.party_stance}
+                      {t.rule_sets && t.rule_sets.length > 0 ? (
+                        <div
+                          className="space-y-1 max-w-[260px]"
+                          title={t.rule_sets
+                            .map(
+                              (rs) =>
+                                `${rs.name}（${docTypeLabel(rs.doc_type)} · ${STANCE_LABEL[rs.party_stance] || rs.party_stance}）`
+                            )
+                            .join('\n')}
+                        >
+                          <div className="flex flex-wrap items-center gap-1">
+                            {t.rule_sets.slice(0, 2).map((rs) => (
+                              <span
+                                key={rs.id}
+                                className="inline-block max-w-[160px] truncate px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-medium text-[11px]"
+                              >
+                                {rs.name.replace(/\s*·\s*合规义务清单$/, '')}
+                              </span>
+                            ))}
+                            {t.rule_sets.length > 2 && (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-medium">
+                                +{t.rule_sets.length - 2}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {Array.from(
+                              new Set(t.rule_sets.map((rs) => docTypeLabel(rs.doc_type)))
+                            ).join(' / ')}{' '}
+                            ·{' '}
+                            {Array.from(
+                              new Set(
+                                t.rule_sets.map(
+                                  (rs) => STANCE_LABEL[rs.party_stance] || rs.party_stance
+                                )
+                              )
+                            ).join(' / ')}
+                          </div>
+                        </div>
+                      ) : (
+                        <span>
+                          {docTypeLabel(t.doc_type)} · {STANCE_LABEL[t.party_stance] || t.party_stance}
+                        </span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4">
                       {t.status === 'AWAITING_CONFIRM' && (

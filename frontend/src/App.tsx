@@ -13,7 +13,7 @@ import { ReviewPage } from './pages/ReviewPage';
 import { SensitiveDictPage } from './pages/SensitiveDictPage';
 import { SystemSecurityPage } from './pages/SystemSecurityPage';
 import { WorkbenchPage } from './pages/WorkbenchPage';
-import type { DashboardData, RuleSet, UserInfo } from './types';
+import type { DashboardData, DocTypeItem, RuleSet, UserInfo } from './types';
 
 type ViewState =
   | { type: 'nav'; nav: NavKey }
@@ -26,6 +26,7 @@ function AppContent() {
   const [view, setView] = useState<ViewState>({ type: 'nav', nav: 'workbench' });
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [ruleSets, setRuleSets] = useState<RuleSet[]>([]);
+  const [docTypes, setDocTypes] = useState<DocTypeItem[]>([]);
 
   // Change Password Modal state
   const [showPwdModal, setShowPwdModal] = useState(false);
@@ -52,9 +53,14 @@ function AppContent() {
 
   const loadGlobalData = useCallback(async () => {
     try {
-      const [dash, sets] = await Promise.all([api.getDashboard(), api.listRuleSets()]);
+      const [dash, sets, dTypes] = await Promise.all([
+        api.getDashboard(),
+        api.listRuleSets(),
+        api.listDocTypes(),
+      ]);
       setDashboard(dash);
       setRuleSets(sets);
+      setDocTypes(dTypes);
       setAuthUser(dash.user);
     } catch (err) {
       console.error('Failed to load workspace data:', err);
@@ -161,6 +167,7 @@ function AppContent() {
           <WorkbenchPage
             dashboard={dashboard}
             ruleSets={ruleSets}
+            docTypes={docTypes}
             onRefresh={loadGlobalData}
             onOpenDesensitization={(taskId) => setView({ type: 'desensitization', taskId })}
             onOpenReview={(taskId) => setView({ type: 'review', taskId })}
@@ -170,6 +177,7 @@ function AppContent() {
         {view.type === 'nav' && view.nav === 'kb' && (
           <KnowledgeBasePage
             ruleSets={ruleSets}
+            docTypes={docTypes}
             currentUser={authUser}
             onRuleSetsChanged={loadGlobalData}
           />
@@ -221,6 +229,7 @@ function AppContent() {
         {view.type === 'review' && (
           <ReviewPage
             taskId={view.taskId}
+            docTypes={docTypes}
             onBack={() => {
               loadGlobalData();
               setView({ type: 'nav', nav: 'workbench' });

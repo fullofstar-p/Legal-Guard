@@ -4,6 +4,7 @@ import type {
   DepartmentItem,
   DesensitizationPreview,
   DetectedEntity,
+  DocTypeItem,
   KBChunkDetail,
   KBDocumentItem,
   LoginResponse,
@@ -139,15 +140,6 @@ export const api = {
       body: fd,
     });
   },
-  createFromSample: (sampleKey: string, ruleSetId?: string, amountStrategy = 'RANGE') =>
-    request<{ task_id: string; status: string }>('/api/tasks/from-sample', {
-      method: 'POST',
-      body: JSON.stringify({
-        sample_key: sampleKey,
-        rule_set_id: ruleSetId || null,
-        amount_strategy: amountStrategy,
-      }),
-    }),
   getDesensitization: (taskId: string) =>
     request<DesensitizationPreview>(`/api/tasks/${taskId}/desensitization`),
   updateDesensitization: (
@@ -155,6 +147,7 @@ export const api = {
     payload: {
       entities?: DetectedEntity[];
       add_term?: string;
+      add_placeholder?: string;
       add_entity_type?: string;
       add_to_global_dict?: boolean;
       whitelist_term?: string;
@@ -192,7 +185,7 @@ export const api = {
       save_as_exception?: boolean;
     }
   ) =>
-    request<{ ok: boolean; saved_exception: boolean }>(
+    request<{ ok: boolean; saved_exception: boolean; removed_exception?: boolean }>(
       `/api/tasks/${taskId}/findings/${findingId}`,
       {
         method: 'PATCH',
@@ -204,7 +197,34 @@ export const api = {
       method: 'POST',
     }),
 
-  // Knowledge Base & Rule Sets
+  // Knowledge Base, Doc Types & Rule Sets
+  listDocTypes: () => request<DocTypeItem[]>('/api/kb/doc-types'),
+  createDocType: (payload: {
+    code: string;
+    name: string;
+    description?: string;
+    sort_order?: number;
+  }) =>
+    request<DocTypeItem>('/api/kb/doc-types', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateDocType: (
+    docTypeId: string,
+    payload: {
+      code?: string;
+      name?: string;
+      description?: string;
+      sort_order?: number;
+    }
+  ) =>
+    request<DocTypeItem>(`/api/kb/doc-types/${docTypeId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteDocType: (docTypeId: string) =>
+    request<{ ok: boolean }>(`/api/kb/doc-types/${docTypeId}`, { method: 'DELETE' }),
+
   listRuleSets: () => request<RuleSet[]>('/api/kb/rule-sets'),
   createRuleSet: (payload: {
     name: string;
@@ -217,6 +237,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateRuleSet: (
+    ruleSetId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      doc_type?: string;
+      party_stance?: string;
+      version?: string;
+      is_active?: boolean;
+    }
+  ) =>
+    request<{ id: string; name: string; is_active: boolean }>(`/api/kb/rule-sets/${ruleSetId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteRuleSet: (ruleSetId: string) =>
+    request<{ ok: boolean }>(`/api/kb/rule-sets/${ruleSetId}`, { method: 'DELETE' }),
   listRules: (
     ruleSetId: string,
     params: { page?: number; page_size?: number; keyword?: string } = {}
@@ -353,6 +390,12 @@ export const api = {
     }>('/api/kb/reindex-embeddings', {
       method: 'POST',
     }),
+  refreshRuleKeywords: (ruleSetId?: string) => {
+    const qs = ruleSetId ? `?rule_set_id=${encodeURIComponent(ruleSetId)}` : '';
+    return request<{ updated_count: number }>(`/api/kb/rules/refresh-keywords${qs}`, {
+      method: 'POST',
+    });
+  },
   uploadKBDocument: (file: File, title: string, docType: string) => {
     const fd = new FormData();
     fd.append('file', file);
