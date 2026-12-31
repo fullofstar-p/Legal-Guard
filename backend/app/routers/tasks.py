@@ -33,7 +33,7 @@ from app.models import (
     User,
 )
 from app.schemas import BatchDeleteRequest, FindingReviewUpdate, ReAuditRequest, UpdateEntitiesRequest
-from app.security import decrypt_mapping, encrypt_mapping
+from app.security import decrypt_mapping, encrypt_mapping, save_upload_file_limited
 from app.services.audit_engine import (
     clear_task_cancel,
     get_task_elapsed_seconds,
@@ -421,8 +421,10 @@ async def upload_and_desensitize(
         raise HTTPException(status_code=400, detail="请至少选择一个合规规则集")
 
     dest = settings.data_path / "uploads" / f"{uuid.uuid4()}{ext}"
-    with dest.open("wb") as fp:
-        shutil.copyfileobj(file.file, fp)
+    try:
+        save_upload_file_limited(file, dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
 
     task = _create_task_from_file(
         db,

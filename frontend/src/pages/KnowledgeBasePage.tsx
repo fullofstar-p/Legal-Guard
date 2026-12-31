@@ -26,7 +26,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, downloadAuthedFile } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import { Pagination } from '../components/Pagination';
 import type {
@@ -1147,14 +1147,24 @@ export function KnowledgeBasePage({
                   />
                 </div>
                 {selectedSetId && (
-                  <a
-                    href={`/api/kb/rule-sets/${selectedSetId}/export-csv`}
-                    onClick={() => notify('info', '正在导出当前规则集 CSV（可直接用 Excel 编辑后回导）')}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      notify('info', '正在导出当前规则集 CSV（可直接用 Excel 编辑后回导）');
+                      try {
+                        await downloadAuthedFile(
+                          `/api/kb/rule-sets/${selectedSetId}/export-csv`,
+                          '合规规则清单.csv'
+                        );
+                      } catch (err) {
+                        notify('error', '导出 CSV 失败', err instanceof Error ? err.message : undefined);
+                      }
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
                   >
                     <Download className="w-3.5 h-3.5" />
                     导出 CSV
-                  </a>
+                  </button>
                 )}
                 {canEdit && (
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold cursor-pointer">

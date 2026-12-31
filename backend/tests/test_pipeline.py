@@ -1725,3 +1725,75 @@ def test_p0_p1_inline_suggestion_accepted_exports_reaudit_cancel_xlsx_norm_and_d
         c_res = client.post(f"/api/tasks/{tid}/cancel", headers=h_legal)
         assert c_res.status_code == 200
         assert c_res.json()["cancelled"] is False
+
+
+def test_p2_production_security_baseline_ip_ratelimit_upload_limit_and_audit_csv():
+    from app.config import Settings, settings, validate_production_security_baseline
+    from app.routers.auth import reset_ip_rate_limiter
+
+    # 1. Production secret-key baseline enforcement
+    for bad_key in ("legalguard-dev-secret-key-please-change-in-production", "change-me-123456789012345678901234", "too-short"):
+        try:
+            validate_production_security_baseline(Settings(app_env="production", app_secret_key=bad_key))
+            raise AssertionError(f"Expected weak secret {bad_key!r} to be rejected in production")
+        except RuntimeError as exc:
+            assert "APP_SECRET_KEY" in str(exc)
+
+    # Strong 32+ char secret passes cleanly
+    validate_production_security_baseline(
+        Settings(app_env="production", app_secret_key="9f8e7d6c5b4a39281716151413121110aabbccdd")
+    )
+
+    with TestClient(app) as client:
+        h_admin = _auth_headers(client, "admin", "Admin@123")
+
+        # 2. IP-based login rate limiting (prevents credential stuffing across distinct usernames)
+        orig_ip_max = settings.auth_ip_rate_limit_max
+        reset_ip_rate_limiter()
+        try:
+            settings.auth_ip_rate_limit_max = 3
+            for i in range(3):
+                r = client.post("/api/auth/login", json={"username": f"probe_user_{i}", "password": "Wrong@123"})
+                assert r.status_code == 401
+            blocked = client.post("/api/auth/login", json={"username": "probe_user_99", "password": "Wrong@123"})
+            assert blocked.status_code == 429
+            assert "频繁" in blocked.json()["detail"]
+        finally:
+            settings.auth_ip_rate_limit_max = orig_ip_max
+            reset_ip_rate_limiter()
+
+        # 3. Upload file size limit (HTTP 413)
+        orig_max_mb = settings.max_upload_mb
+        try:
+            settings.max_upload_mb = 1
+            sets = client.get("/api/kb/rule-sets", headers=h_admin).json()
+            oversized = b"A" * (1024 * 1024 + 4096)
+            up = client.post(
+                "/api/tasks/upload",
+                headers=h_admin,
+                data={"rule_set_id": sets[0]["id"], "amount_strategy": "RANGE"},
+                files={"file": ("oversized_doc.txt", oversized, "text/plain")},
+            )
+            assert up.status_code == 413
+            assert "上限" in up.json()["detail"]
+        finally:
+            settings.max_upload_mb = orig_max_mb
+
+        # 4. Security & Outbound audit logs date-range filtering + CSV export
+        sec_csv = client.get("/api/governance/security-logs/export-csv", headers=h_admin)
+        assert sec_csv.status_code == 200
+        assert sec_csv.content.startswith(b"\xef\xbb\xbf")
+        assert "动作类型" in sec_csv.content.decode("utf-8-sig")
+
+        sec_future = client.get("/api/governance/security-logs?start_date=2099-01-01", headers=h_admin)
+        assert sec_future.status_code == 200
+        assert sec_future.json()["total"] == 0
+
+        out_csv = client.get("/api/governance/outbound-logs/export-csv", headers=h_admin)
+        assert out_csv.status_code == 200
+        assert out_csv.content.startswith(b"\xef\xbb\xbf")
+        assert "模型名称" in out_csv.content.decode("utf-8-sig")
+
+        out_future = client.get("/api/governance/outbound-logs?start_date=2099-01-01", headers=h_admin)
+        assert out_future.status_code == 200
+        assert out_future.json()["total"] == 0

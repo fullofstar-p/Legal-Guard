@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  Crosshair,
   Download,
   Eye,
   EyeOff,
@@ -14,11 +17,12 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Square,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, downloadAuthedFile } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import type { DesensitizationPreview, DetectedEntity } from '../types';
 
@@ -41,7 +45,11 @@ const ENTITY_BADGE_COLOR: Record<string, string> = {
   CUSTOM: 'bg-indigo-100 text-indigo-800 border-indigo-200',
 };
 
-function renderHighlightedDesensitizedText(text: string, entities: DetectedEntity[]) {
+function renderHighlightedDesensitizedText(
+  text: string,
+  entities: DetectedEntity[],
+  focusedPlaceholder?: string | null
+) {
   const activePlaceholders = entities
     .filter((e) => e.enabled)
     .sort((a, b) => b.placeholder.length - a.placeholder.length);
@@ -58,11 +66,14 @@ function renderHighlightedDesensitizedText(text: string, entities: DetectedEntit
     const ent = phMap.get(part);
     if (!ent) return <span key={idx}>{part}</span>;
     const cls = ENTITY_BADGE_COLOR[ent.entity_type] || ENTITY_BADGE_COLOR.CUSTOM;
+    const isFocused = Boolean(focusedPlaceholder && part === focusedPlaceholder);
     return (
       <span
         key={idx}
         title={`原文：${ent.original}（类型：${ent.category_label}）`}
-        className={`inline-block px-1.5 py-0.2 mx-0.5 rounded border text-xs font-mono font-medium ${cls}`}
+        className={`inline-block px-1.5 py-0.2 mx-0.5 rounded border text-xs font-mono font-medium ${cls} ${
+          isFocused ? 'ring-2 ring-blue-600 shadow-sm scale-[1.03]' : ''
+        }`}
       >
         {part}
       </span>
@@ -96,6 +107,11 @@ export function DesensitizationPage({
     modelName: '',
   });
   const [error, setError] = useState('');
+  const [docSearch, setDocSearch] = useState('');
+  const [focusedEntityId, setFocusedEntityId] = useState<string | null>(null);
+  const [focusedOccIdx, setFocusedOccIdx] = useState(0);
+  const leftScrollRef = useRef<HTMLDivElement | null>(null);
+  const blockRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const loadPreview = async () => {
     try {
@@ -166,6 +182,85 @@ export function DesensitizationPage({
     }
     return groups;
   }, [data]);
+
+  const focusedEntity = useMemo(
+    () => (data?.entities || []).find((e) => e.id === focusedEntityId) || null,
+    [data, focusedEntityId]
+  );
+
+  const focusedBlockIds = useMemo(() => {
+    if (!focusedEntity || !data) return [] as string[];
+    const ids: string[] = [];
+    for (const b of data.blocks) {
+      if (
+        (focusedEntity.original && b.raw_text.includes(focusedEntity.original)) ||
+        (focusedEntity.enabled &&
+          focusedEntity.placeholder &&
+          b.desensitized_text.includes(focusedEntity.placeholder))
+      ) {
+        ids.push(b.id);
+      }
+    }
+    return ids;
+  }, [focusedEntity, data]);
+
+  const visibleBlocks = useMemo(() => {
+    const all = data?.blocks || [];
+    const kw = docSearch.trim().toLowerCase();
+    if (!kw) return all;
+    return all.filter(
+      (b) =>
+        b.raw_text.toLowerCase().includes(kw) || b.desensitized_text.toLowerCase().includes(kw)
+    );
+  }, [data, docSearch]);
+
+  const scrollToBlock = (blockId: string) => {
+    const container = leftScrollRef.current;
+    const target = blockRefs.current[blockId];
+    if (!container || !target) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const relTop = tRect.top - cRect.top + container.scrollTop;
+    const offset = Math.min(container.clientHeight * 0.25, 140);
+    container.scrollTo({ top: Math.max(0, relTop - offset), behavior: 'smooth' });
+  };
+
+  const handleFocusEntity = (ent: DetectedEntity) => {
+    if (!data) return;
+    const matchedIds = data.blocks
+      .filter(
+        (b) =>
+          (ent.original && b.raw_text.includes(ent.original)) ||
+          (ent.enabled && ent.placeholder && b.desensitized_text.includes(ent.placeholder))
+      )
+      .map((b) => b.id);
+    if (matchedIds.length === 0) {
+      notify('info', `未在当前预览段落中找到「${ent.original}」`);
+      return;
+    }
+    const nextIdx =
+      focusedEntityId === ent.id ? (focusedOccIdx + 1) % matchedIds.length : 0;
+    setFocusedEntityId(ent.id);
+    setFocusedOccIdx(nextIdx);
+    if (docSearch.trim()) setDocSearch('');
+    requestAnimationFrame(() => scrollToBlock(matchedIds[nextIdx]));
+  };
+
+  const stepFocusedEntity = (delta: -1 | 1) => {
+    if (focusedBlockIds.length === 0) return;
+    const nextIdx = (focusedOccIdx + delta + focusedBlockIds.length) % focusedBlockIds.length;
+    setFocusedOccIdx(nextIdx);
+    requestAnimationFrame(() => scrollToBlock(focusedBlockIds[nextIdx]));
+  };
+
+  const handleDownload = async (path: string, fallbackName: string, infoMsg: string) => {
+    notify('info', infoMsg);
+    try {
+      await downloadAuthedFile(path, fallbackName);
+    } catch (err) {
+      notify('error', '导出失败', err instanceof Error ? err.message : undefined);
+    }
+  };
 
   const handleToggleEntity = async (entityId: string) => {
     if (!data) return;
@@ -474,22 +569,34 @@ export function DesensitizationPage({
             <RefreshCw className={`w-3.5 h-3.5 ${updating ? 'animate-spin' : ''}`} />
             按最新规则重新识别
           </button>
-          <a
-            href={`/api/tasks/${taskId}/export/desensitized-txt`}
-            onClick={() => notify('info', '正在导出脱敏纯文本 (.txt)...')}
+          <button
+            type="button"
+            onClick={() =>
+              handleDownload(
+                `/api/tasks/${taskId}/export/desensitized-txt`,
+                `${data?.task.file_name || 'document'}_脱敏版.txt`,
+                '正在导出脱敏纯文本 (.txt)...'
+              )
+            }
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
           >
             <FileText className="w-3.5 h-3.5" />
             导出脱敏 TXT
-          </a>
-          <a
-            href={`/api/tasks/${taskId}/export/desensitized`}
-            onClick={() => notify('info', '正在按原字体排版无损生成脱敏文件...')}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleDownload(
+                `/api/tasks/${taskId}/export/desensitized`,
+                `${data?.task.file_name || 'document'}_脱敏版.docx`,
+                '正在按原字体排版无损生成脱敏文件...'
+              )
+            }
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold"
           >
             <Download className="w-3.5 h-3.5" />
             导出脱敏文件（原格式）
-          </a>
+          </button>
           <button
             onClick={handleConfirmAndAudit}
             disabled={updating}
@@ -535,49 +642,156 @@ export function DesensitizationPage({
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
         {/* Left: Desensitized Document Preview */}
         <div
+          ref={leftScrollRef}
           onMouseUp={handleDocumentMouseUp}
           className="lg:col-span-8 overflow-y-auto p-6 bg-slate-50 border-r border-slate-200"
         >
           <div className="max-w-3xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-8 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 text-xs text-slate-500">
-              <span>{showRaw ? '原始文档内容（仅内网可见）' : '待出境脱敏预览（鼠标划选漏网词可快速补充脱敏）'}</span>
-              <span>违约金比例、账期、质保期等判定阈值已自动保留</span>
-            </div>
-
-            {(data?.blocks || []).map((b) => (
-              <div key={b.id} className="leading-relaxed">
-                {b.block_type === 'header' || b.block_type === 'footer' ? (
-                  <div className="px-3 py-2 rounded-lg bg-sky-50/70 border border-dashed border-sky-300 text-xs text-slate-700 flex items-start gap-2">
-                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-semibold text-[10px]">
-                      {b.block_type === 'header' ? '页眉' : '页脚'}
+            <div className="sticky top-0 z-10 -mx-8 -mt-8 px-8 py-3 mb-2 bg-white/95 backdrop-blur border-b border-slate-100 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>
+                  {showRaw
+                    ? '原始文档内容（仅内网可见）'
+                    : '待出境脱敏预览（划选漏网词可补充，点击右侧实体可快速定位）'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={docSearch}
+                      onChange={(e) => setDocSearch(e.target.value)}
+                      placeholder="搜索文档原文/替换词..."
+                      className="pl-6 pr-6 py-1 rounded-md border border-slate-200 bg-slate-50 text-[11px] w-44 focus:w-56 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500 transition-all"
+                    />
+                    {docSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setDocSearch('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  {docSearch.trim() && (
+                    <span className="text-[11px] text-blue-700 font-medium">
+                      命中 {visibleBlocks.length} 段
                     </span>
-                    <span className="whitespace-pre-wrap break-all">
-                      {showRaw
-                        ? b.raw_text
-                        : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
+                  )}
+                </div>
+              </div>
+
+              {focusedEntity && focusedBlockIds.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Crosshair className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span className="truncate">
+                      定位实体：<strong>{focusedEntity.original}</strong> →{' '}
+                      <span className="font-mono">{focusedEntity.placeholder}</span>
                     </span>
                   </div>
-                ) : b.block_type === 'heading' ? (
-                  <h3 className="text-base font-bold text-slate-900 pt-2">
-                    {showRaw
-                      ? b.raw_text
-                      : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
-                  </h3>
-                ) : b.block_type === 'table' ? (
-                  <pre className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono whitespace-pre-wrap text-slate-700 overflow-x-auto">
-                    {showRaw
-                      ? b.raw_text
-                      : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
-                  </pre>
-                ) : (
-                  <p className="text-sm text-slate-700 whitespace-pre-wrap">
-                    {showRaw
-                      ? b.raw_text
-                      : renderHighlightedDesensitizedText(b.desensitized_text, data?.entities || [])}
-                  </p>
-                )}
-              </div>
-            ))}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[11px] text-blue-700">
+                      {focusedOccIdx + 1} / {focusedBlockIds.length} 段
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => stepFocusedEntity(-1)}
+                      title="上一处"
+                      className="p-0.5 rounded border border-blue-200 bg-white hover:bg-blue-100 text-blue-700"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stepFocusedEntity(1)}
+                      title="下一处"
+                      className="p-0.5 rounded border border-blue-200 bg-white hover:bg-blue-100 text-blue-700"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFocusedEntityId(null)}
+                      title="清除定位"
+                      className="p-0.5 rounded text-blue-500 hover:text-blue-900"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {visibleBlocks.map((b) => {
+              const isFocusedBlock =
+                Boolean(focusedEntity) && focusedBlockIds[focusedOccIdx] === b.id;
+              const isMatchedBlock = Boolean(focusedEntity) && focusedBlockIds.includes(b.id);
+              const focusPh = focusedEntity?.enabled ? focusedEntity.placeholder : null;
+              return (
+                <div
+                  key={b.id}
+                  ref={(el) => {
+                    blockRefs.current[b.id] = el;
+                  }}
+                  className={`leading-relaxed transition-all ${
+                    isFocusedBlock
+                      ? 'p-2.5 -mx-2.5 rounded-lg bg-blue-50/70 ring-2 ring-blue-500'
+                      : isMatchedBlock
+                      ? 'p-1.5 -mx-1.5 rounded-lg bg-blue-50/30 border-l-2 border-blue-300'
+                      : ''
+                  }`}
+                >
+                  {b.block_type === 'header' || b.block_type === 'footer' ? (
+                    <div className="px-3 py-2 rounded-lg bg-sky-50/70 border border-dashed border-sky-300 text-xs text-slate-700 flex items-start gap-2">
+                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-semibold text-[10px]">
+                        {b.block_type === 'header' ? '页眉' : '页脚'}
+                      </span>
+                      <span className="whitespace-pre-wrap break-all">
+                        {showRaw
+                          ? b.raw_text
+                          : renderHighlightedDesensitizedText(
+                              b.desensitized_text,
+                              data?.entities || [],
+                              focusPh
+                            )}
+                      </span>
+                    </div>
+                  ) : b.block_type === 'heading' ? (
+                    <h3 className="text-base font-bold text-slate-900 pt-2">
+                      {showRaw
+                        ? b.raw_text
+                        : renderHighlightedDesensitizedText(
+                            b.desensitized_text,
+                            data?.entities || [],
+                            focusPh
+                          )}
+                    </h3>
+                  ) : b.block_type === 'table' ? (
+                    <pre className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono whitespace-pre-wrap text-slate-700 overflow-x-auto">
+                      {showRaw
+                        ? b.raw_text
+                        : renderHighlightedDesensitizedText(
+                            b.desensitized_text,
+                            data?.entities || [],
+                            focusPh
+                          )}
+                    </pre>
+                  ) : (
+                    <p className="text-sm text-slate-700 whitespace-pre-wrap">
+                      {showRaw
+                        ? b.raw_text
+                        : renderHighlightedDesensitizedText(
+                            b.desensitized_text,
+                            data?.entities || [],
+                            focusPh
+                          )}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -656,22 +870,35 @@ export function DesensitizationPage({
                 <div className="space-y-1.5">
                   {items.map((ent) => {
                     const badgeCls = ENTITY_BADGE_COLOR[ent.entity_type] || ENTITY_BADGE_COLOR.CUSTOM;
+                    const isEntFocused = focusedEntityId === ent.id;
                     return (
                       <div
                         key={ent.id}
-                        className={`p-2.5 rounded-lg border transition-colors ${
-                          ent.enabled
-                            ? 'bg-white border-slate-200'
+                        onClick={() => {
+                          if (editingEntityId !== ent.id) handleFocusEntity(ent);
+                        }}
+                        title="点击定位左侧文档中出现位置（重复点击切换下一处）"
+                        className={`p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                          isEntFocused
+                            ? 'bg-blue-50/60 border-blue-500 ring-1 ring-blue-300'
+                            : ent.enabled
+                            ? 'bg-white border-slate-200 hover:border-blue-300'
                             : 'bg-slate-50 border-slate-200/70 opacity-60'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="text-xs font-medium text-slate-900 break-all">
-                              {ent.original}
+                            <div className="text-xs font-medium text-slate-900 break-all flex items-center gap-1">
+                              <span>{ent.original}</span>
+                              {isEntFocused && (
+                                <Crosshair className="w-3 h-3 text-blue-600 shrink-0" />
+                              )}
                             </div>
                             {editingEntityId === ent.id ? (
-                              <div className="flex items-center gap-1 mt-1.5">
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="flex items-center gap-1 mt-1.5"
+                              >
                                 <input
                                   type="text"
                                   value={editingPlaceholder}
@@ -705,7 +932,8 @@ export function DesensitizationPage({
                                   {ent.placeholder}
                                 </span>
                                 <button
-                                  onClick={() => {
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     setEditingEntityId(ent.id);
                                     setEditingPlaceholder(ent.placeholder);
                                   }}
@@ -719,7 +947,10 @@ export function DesensitizationPage({
                               </div>
                             )}
                           </div>
-                          <div className="flex flex-col items-end gap-1 shrink-0">
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex flex-col items-end gap-1 shrink-0"
+                          >
                             <button
                               onClick={() => handleToggleEntity(ent.id)}
                               disabled={updating}

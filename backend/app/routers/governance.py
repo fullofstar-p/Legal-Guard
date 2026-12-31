@@ -1,10 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
+import csv
+from datetime import datetime, timedelta, timezone
+import io
 import json
 import re
 import time
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 import httpx
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -641,14 +646,18 @@ def delete_user(
     return {"ok": True, "reassigned_tasks": reassigned}
 
 
-@router.get("/security-logs")
-def list_security_audit_logs(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(15, ge=1, le=100),
-    keyword: str = Query(""),
-    _admin: User = Depends(require_permission("security_logs:read")),
-    db: Session = Depends(get_db),
-):
+def _parse_iso_date_bound(raw: str, *, end_of_day: bool = False) -> Optional[datetime]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return dt + timedelta(days=1) if end_of_day else dt
+    except ValueError:
+        return None
+
+
+def _build_security_logs_query(db: Session, keyword: str, start_date: str, end_date: str):
     q = db.query(SecurityAuditLog)
     if keyword.strip():
         kw = f"%{keyword.strip()}%"
@@ -660,6 +669,46 @@ def list_security_audit_logs(
                 SecurityAuditLog.detail.ilike(kw),
             )
         )
+    start_dt = _parse_iso_date_bound(start_date, end_of_day=False)
+    end_dt = _parse_iso_date_bound(end_date, end_of_day=True)
+    if start_dt:
+        q = q.filter(SecurityAuditLog.created_at >= start_dt)
+    if end_dt:
+        q = q.filter(SecurityAuditLog.created_at < end_dt)
+    return q
+
+
+def _build_outbound_logs_query(db: Session, keyword: str, start_date: str, end_date: str):
+    q = db.query(OutboundAPIAuditLog)
+    if keyword.strip():
+        kw = f"%{keyword.strip()}%"
+        q = q.filter(
+            or_(
+                OutboundAPIAuditLog.provider_model.ilike(kw),
+                OutboundAPIAuditLog.stage.ilike(kw),
+                OutboundAPIAuditLog.sent_desensitized_payload.ilike(kw),
+            )
+        )
+    start_dt = _parse_iso_date_bound(start_date, end_of_day=False)
+    end_dt = _parse_iso_date_bound(end_date, end_of_day=True)
+    if start_dt:
+        q = q.filter(OutboundAPIAuditLog.created_at >= start_dt)
+    if end_dt:
+        q = q.filter(OutboundAPIAuditLog.created_at < end_dt)
+    return q
+
+
+@router.get("/security-logs")
+def list_security_audit_logs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1, le=100),
+    keyword: str = Query(""),
+    start_date: str = Query(""),
+    end_date: str = Query(""),
+    _admin: User = Depends(require_permission("security_logs:read")),
+    db: Session = Depends(get_db),
+):
+    q = _build_security_logs_query(db, keyword, start_date, end_date)
     rows, meta = paginate_query(
         q.order_by(SecurityAuditLog.created_at.desc()), page=page, page_size=page_size
     )
@@ -680,25 +729,55 @@ def list_security_audit_logs(
     return {"items": items, **meta}
 
 
+@router.get("/security-logs/export-csv")
+def export_security_audit_logs_csv(
+    keyword: str = Query(""),
+    start_date: str = Query(""),
+    end_date: str = Query(""),
+    _admin: User = Depends(require_permission("security_logs:read")),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        _build_security_logs_query(db, keyword, start_date, end_date)
+        .order_by(SecurityAuditLog.created_at.desc())
+        .limit(5000)
+        .all()
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["时间", "操作账号", "角色", "动作类型", "结果", "目标对象", "事件明细", "来源 IP"])
+    for r in rows:
+        writer.writerow(
+            [
+                r.created_at.isoformat() if r.created_at else "",
+                r.actor_username or "",
+                r.actor_role or "",
+                r.action or "",
+                "成功" if r.success else "拦截/失败",
+                r.target or "",
+                r.detail or "",
+                r.ip_address or "",
+            ]
+        )
+    fname = quote(f"安全与权限审计日志_{datetime.now().strftime('%Y%m%d')}.csv")
+    return Response(
+        content=("\ufeff" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+    )
+
+
 @router.get("/outbound-logs")
 def list_outbound_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     keyword: str = Query(""),
+    start_date: str = Query(""),
+    end_date: str = Query(""),
     _user: User = Depends(require_permission("audit_logs:read")),
     db: Session = Depends(get_db),
 ):
-
-    q = db.query(OutboundAPIAuditLog)
-    if keyword.strip():
-        kw = f"%{keyword.strip()}%"
-        q = q.filter(
-            or_(
-                OutboundAPIAuditLog.provider_model.ilike(kw),
-                OutboundAPIAuditLog.stage.ilike(kw),
-                OutboundAPIAuditLog.sent_desensitized_payload.ilike(kw),
-            )
-        )
+    q = _build_outbound_logs_query(db, keyword, start_date, end_date)
     logs, meta = paginate_query(q.order_by(OutboundAPIAuditLog.created_at.desc()), page=page, page_size=page_size)
     task_map = {t.id: t.file_name for t in db.query(AuditTask).all()}
     items = [
@@ -717,6 +796,48 @@ def list_outbound_logs(
         for lg in logs
     ]
     return {"items": items, **meta}
+
+
+@router.get("/outbound-logs/export-csv")
+def export_outbound_logs_csv(
+    keyword: str = Query(""),
+    start_date: str = Query(""),
+    end_date: str = Query(""),
+    _user: User = Depends(require_permission("audit_logs:read")),
+    db: Session = Depends(get_db),
+):
+    logs = (
+        _build_outbound_logs_query(db, keyword, start_date, end_date)
+        .order_by(OutboundAPIAuditLog.created_at.desc())
+        .limit(5000)
+        .all()
+    )
+    task_map = {t.id: t.file_name for t in db.query(AuditTask).all()}
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["时间", "关联文档", "任务 ID", "模型名称", "审查阶段", "输入 Token", "输出 Token", "耗时(ms)", "出境脱敏内容摘要"]
+    )
+    for lg in logs:
+        writer.writerow(
+            [
+                lg.created_at.isoformat() if lg.created_at else "",
+                task_map.get(lg.task_id, ""),
+                lg.task_id or "",
+                lg.provider_model or "",
+                lg.stage or "",
+                lg.prompt_tokens or 0,
+                lg.completion_tokens or 0,
+                lg.latency_ms or 0,
+                (lg.sent_desensitized_payload or "")[:1000],
+            ]
+        )
+    fname = quote(f"出境脱敏审计日志_{datetime.now().strftime('%Y%m%d')}.csv")
+    return Response(
+        content=("\ufeff" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+    )
 
 
 @router.get("/sensitive-terms")

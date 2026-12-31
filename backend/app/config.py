@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     auth_cookie_secure: bool = False
     auth_max_failed_attempts: int = 5
     auth_lockout_minutes: int = 15
+    auth_ip_rate_limit_max: int = 20
+    auth_ip_rate_limit_window_seconds: int = 60
+    max_upload_mb: int = 50
     cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
     database_url: str = "sqlite:///./data/legalguard.db"
     data_dir: str = "./data"
@@ -41,3 +44,23 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+_WEAK_SECRET_SUBSTRINGS = (
+    "legalguard-dev-secret-key",
+    "please-change-in-production",
+    "change-me",
+    "your-secret",
+    "default-secret",
+)
+
+
+def validate_production_security_baseline(cfg: Settings = settings) -> None:
+    """Block startup in production when APP_SECRET_KEY is weak or left as a template placeholder."""
+    if (cfg.app_env or "").strip().lower() != "production":
+        return
+    key = (cfg.app_secret_key or "").strip()
+    low = key.lower()
+    if len(key) < 32 or any(w in low for w in _WEAK_SECRET_SUBSTRINGS):
+        raise RuntimeError(
+            "生产环境启动被安全基线拦截：APP_SECRET_KEY 不得使用默认/示例弱密钥且长度必须 >= 32 字符，请在 .env 中配置高强度随机密钥！"
+        )

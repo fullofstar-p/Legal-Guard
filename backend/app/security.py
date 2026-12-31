@@ -171,3 +171,51 @@ def decrypt_mapping(blob: bytes) -> Dict[str, str]:
 
     # Legacy plain JSON fallback if any
     return json.loads(blob.decode("utf-8"))
+
+
+def save_upload_file_limited(upload_file, dest_path, max_mb: Optional[int] = None) -> int:
+    """
+    Streams an uploaded FastAPI UploadFile to `dest_path` while enforcing a strict byte limit.
+    Raises ValueError if the upload exceeds `max_mb` MB (cleaning up the partial file).
+    """
+    limit_mb = max(1, int(max_mb if max_mb is not None else settings.max_upload_mb))
+    limit_bytes = limit_mb * 1024 * 1024
+    total = 0
+    chunk_size = 64 * 1024
+    try:
+        with dest_path.open("wb") as fp:
+            while True:
+                chunk = upload_file.file.read(chunk_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit_bytes:
+                    raise ValueError(
+                        f"上传文件体积超过上限（最大允许 {limit_mb} MB），请压缩或拆分文档后重试"
+                    )
+                fp.write(chunk)
+    except Exception:
+        try:
+            dest_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return total
+
+
+def read_upload_bytes_limited(upload_file, max_mb: Optional[int] = None) -> bytes:
+    """Reads an UploadFile into memory while enforcing `max_mb` MB byte limit."""
+    limit_mb = max(1, int(max_mb if max_mb is not None else settings.max_upload_mb))
+    limit_bytes = limit_mb * 1024 * 1024
+    buf = bytearray()
+    chunk_size = 64 * 1024
+    while True:
+        chunk = upload_file.file.read(chunk_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > limit_bytes:
+            raise ValueError(
+                f"上传文件体积超过上限（最大允许 {limit_mb} MB），请压缩或拆分文件后重试"
+            )
+    return bytes(buf)

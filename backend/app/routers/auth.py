@@ -1,4 +1,7 @@
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+import threading
+import time
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
@@ -20,6 +23,42 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication & Session"])
+
+_IP_FAIL_LOCK = threading.Lock()
+_IP_FAIL_TIMESTAMPS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _prune_ip_window(ip: str, now_mono: float, window_sec: int) -> deque[float]:
+    dq = _IP_FAIL_TIMESTAMPS[ip]
+    cutoff = now_mono - max(1, window_sec)
+    while dq and dq[0] < cutoff:
+        dq.popleft()
+    return dq
+
+
+def _is_ip_rate_limited(ip: str) -> tuple[bool, int]:
+    max_attempts = max(1, int(settings.auth_ip_rate_limit_max or 20))
+    window_sec = max(1, int(settings.auth_ip_rate_limit_window_seconds or 60))
+    now_mono = time.monotonic()
+    with _IP_FAIL_LOCK:
+        dq = _prune_ip_window(ip, now_mono, window_sec)
+        if len(dq) >= max_attempts:
+            retry_after = max(1, int(window_sec - (now_mono - dq[0])) + 1)
+            return True, retry_after
+    return False, 0
+
+
+def _record_ip_failure(ip: str) -> None:
+    window_sec = max(1, int(settings.auth_ip_rate_limit_window_seconds or 60))
+    now_mono = time.monotonic()
+    with _IP_FAIL_LOCK:
+        dq = _prune_ip_window(ip, now_mono, window_sec)
+        dq.append(now_mono)
+
+
+def reset_ip_rate_limiter() -> None:
+    with _IP_FAIL_LOCK:
+        _IP_FAIL_TIMESTAMPS.clear()
 
 
 def _set_auth_cookie(response: Response, token: str, max_age_sec: int):
@@ -43,9 +82,27 @@ def login(
 ):
     uname = (body.username or "").strip().lower()
     ip = extract_client_ip(request)
+
+    limited, retry_after = _is_ip_rate_limited(ip)
+    if limited:
+        record_security_event(
+            db,
+            actor_username=uname or "anonymous",
+            action="LOGIN_RATE_LIMITED",
+            target=uname,
+            detail=f"触发同 IP 防撞库限流（约 {retry_after} 秒后重试）",
+            ip_address=ip,
+            success=False,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"当前 IP 登录失败过于频繁，请在约 {retry_after} 秒后重试",
+        )
+
     user = db.query(User).filter(User.username == uname).first()
 
     if not user:
+        _record_ip_failure(ip)
         record_security_event(
             db,
             actor_username=uname or "anonymous",
@@ -99,6 +156,7 @@ def login(
             )
 
     if not verify_password(body.password, user.password_hash):
+        _record_ip_failure(ip)
         user.failed_login_attempts = int(user.failed_login_attempts or 0) + 1
         lock_note = ""
         if user.failed_login_attempts >= settings.auth_max_failed_attempts:

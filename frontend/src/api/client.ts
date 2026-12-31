@@ -75,6 +75,84 @@ async function request<T>(path: string, init: RequestInit = {}, skipAuthRedirect
   return resp.json() as Promise<T>;
 }
 
+function extractFilenameFromDisposition(disposition: string | null, fallback: string): string {
+  if (!disposition) return fallback;
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      return utf8Match[1].trim();
+    }
+  }
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+  return plainMatch?.[1]?.trim() || fallback;
+}
+
+export async function downloadAuthedFile(path: string, fallbackFilename: string): Promise<void> {
+  const headers = new Headers();
+  const token = getAuthToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const resp = await fetch(path, { method: 'GET', headers, credentials: 'include' });
+  if (!resp.ok) {
+    let msg = `导出失败 (${resp.status})`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore
+    }
+    if (resp.status === 401) {
+      setAuthToken(null);
+      if (unauthorizedHandler) unauthorizedHandler();
+    }
+    throw new Error(msg);
+  }
+  const blob = await resp.blob();
+  const filename = extractFilenameFromDisposition(
+    resp.headers.get('Content-Disposition'),
+    fallbackFilename
+  );
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+export async function openAuthedHtmlPreview(path: string): Promise<void> {
+  const headers = new Headers();
+  const token = getAuthToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const resp = await fetch(path, { method: 'GET', headers, credentials: 'include' });
+  if (!resp.ok) {
+    let msg = `打开预览失败 (${resp.status})`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore
+    }
+    if (resp.status === 401) {
+      setAuthToken(null);
+      if (unauthorizedHandler) unauthorizedHandler();
+    }
+    throw new Error(msg);
+  }
+  const htmlText = await resp.text();
+  const blob = new Blob([htmlText], { type: 'text/html;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  window.open(url, '_blank', 'noopener,noreferrer');
+  window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 export const api = {
   // Authentication & Session
   login: async (username: string, password: string) => {
@@ -560,21 +638,41 @@ export const api = {
     }),
   deleteUser: (userId: string) =>
     request<{ ok: boolean }>(`/api/governance/users/${userId}`, { method: 'DELETE' }),
-  listSecurityLogs: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+  listSecurityLogs: (
+    params: {
+      page?: number;
+      page_size?: number;
+      keyword?: string;
+      start_date?: string;
+      end_date?: string;
+    } = {}
+  ) => {
     const sp = new URLSearchParams();
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
     if (params.keyword) sp.set('keyword', params.keyword);
+    if (params.start_date) sp.set('start_date', params.start_date);
+    if (params.end_date) sp.set('end_date', params.end_date);
     const qs = sp.toString();
     return request<PaginatedResponse<SecurityAuditLogItem>>(
       `/api/governance/security-logs${qs ? `?${qs}` : ''}`
     );
   },
-  listOutboundLogs: (params: { page?: number; page_size?: number; keyword?: string } = {}) => {
+  listOutboundLogs: (
+    params: {
+      page?: number;
+      page_size?: number;
+      keyword?: string;
+      start_date?: string;
+      end_date?: string;
+    } = {}
+  ) => {
     const sp = new URLSearchParams();
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
     if (params.keyword) sp.set('keyword', params.keyword);
+    if (params.start_date) sp.set('start_date', params.start_date);
+    if (params.end_date) sp.set('end_date', params.end_date);
     const qs = sp.toString();
     return request<PaginatedResponse<OutboundLogItem>>(
       `/api/governance/outbound-logs${qs ? `?${qs}` : ''}`

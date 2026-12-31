@@ -25,7 +25,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, downloadAuthedFile, openAuthedHtmlPreview } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import { ReAuditModal } from '../components/ReAuditModal';
 import type { AuditFinding, DocTypeItem, ReviewWorkspaceData, RuleSet } from '../types';
@@ -510,6 +510,24 @@ export function ReviewPage({
     exportScope === 'accepted' && acceptedCount > 0 ? 'accepted' : 'all';
   const scopeQs = effectiveExportScope === 'accepted' ? '?scope=accepted' : '';
 
+  const triggerDownload = async (path: string, fallbackName: string, infoMsg: string) => {
+    notify('info', infoMsg);
+    try {
+      await downloadAuthedFile(path, fallbackName);
+    } catch (err) {
+      notify('error', '导出失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const triggerHtmlPreview = async (path: string, infoMsg: string) => {
+    notify('info', infoMsg);
+    try {
+      await openAuthedHtmlPreview(path);
+    } catch (err) {
+      notify('error', '打开报告预览失败', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   return (
     <div className="h-full flex flex-col">
       {/* Top Action & Summary Bar */}
@@ -609,13 +627,11 @@ export function ReviewPage({
             <RefreshCw className="w-3.5 h-3.5" />
             重新审查
           </button>
-          <a
-            href={`/api/tasks/${taskId}/export/report-html${scopeQs}`}
-            target="_blank"
-            rel="noreferrer"
+          <button
+            type="button"
             onClick={() =>
-              notify(
-                'info',
+              triggerHtmlPreview(
+                `/api/tasks/${taskId}/export/report-html${scopeQs}`,
                 effectiveExportScope === 'accepted'
                   ? `已打开仅含已采纳项 (${acceptedCount}) 的 PDF 报告预览`
                   : '已在新标签页打开 A4 排版级 PDF 报告预览'
@@ -629,12 +645,13 @@ export function ReviewPage({
           >
             <Printer className="w-3.5 h-3.5" />
             {effectiveExportScope === 'accepted' ? '已采纳 PDF' : '打印 / PDF 报告'}
-          </a>
-          <a
-            href={`/api/tasks/${taskId}/export/findings-csv${scopeQs}`}
+          </button>
+          <button
+            type="button"
             onClick={() =>
-              notify(
-                'info',
+              triggerDownload(
+                `/api/tasks/${taskId}/export/findings-csv${scopeQs}`,
+                `${data.task.file_name}_合规审查台账.csv`,
                 effectiveExportScope === 'accepted'
                   ? '正在导出仅含已采纳意见的 Excel 风险台账...'
                   : '正在导出 Excel 兼容 CSV 风险台账...'
@@ -648,21 +665,28 @@ export function ReviewPage({
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
             {effectiveExportScope === 'accepted' ? '已采纳台账' : 'Excel 台账'}
-          </a>
-          <a
-            href={`/api/tasks/${taskId}/export/desensitized`}
-            onClick={() => notify('info', '正在按原字体排版无损生成脱敏文件...')}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              triggerDownload(
+                `/api/tasks/${taskId}/export/desensitized`,
+                `${data.task.file_name}_脱敏版.docx`,
+                '正在按原字体排版无损生成脱敏文件...'
+              )
+            }
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-medium"
           >
             <Download className="w-3.5 h-3.5" />
             脱敏原格式
-          </a>
-          <a
-            href={`/api/tasks/${taskId}/export/report-docx${scopeQs}`}
+          </button>
+          <button
+            type="button"
             title="独立的合规审查汇总报告（纯表格与结论，不含原稿批注）"
             onClick={() =>
-              notify(
-                'info',
+              triggerDownload(
+                `/api/tasks/${taskId}/export/report-docx${scopeQs}`,
+                `${data.task.file_name}_合规审查报告.docx`,
                 effectiveExportScope === 'accepted'
                   ? '正在生成并下载仅含已采纳意见的汇总报告 Word...'
                   : '正在生成并下载汇总报告 Word...'
@@ -676,18 +700,19 @@ export function ReviewPage({
           >
             <Download className="w-3.5 h-3.5" />
             {effectiveExportScope === 'accepted' ? '已采纳报告 Word' : '汇总报告 Word'}
-          </a>
+          </button>
           {data.task.can_export_annotated_docx && (
-            <a
-              href={`/api/tasks/${taskId}/export/annotated-docx${scopeQs}`}
+            <button
+              type="button"
               title={
                 effectiveExportScope === 'accepted'
                   ? '仅将已点击「采纳建议」的审查意见以 Word 原生批注回写至原稿'
                   : '将全部未标误报的风险意见以 Word 原生批注回写至原稿'
               }
               onClick={() =>
-                notify(
-                  'info',
+                triggerDownload(
+                  `/api/tasks/${taskId}/export/annotated-docx${scopeQs}`,
+                  `${data.task.file_name}_批注版.docx`,
                   effectiveExportScope === 'accepted'
                     ? '正在生成并下载仅含已采纳意见的原生批注 Word...'
                     : '正在生成并下载带原生批注的原稿 Word...'
@@ -703,7 +728,7 @@ export function ReviewPage({
               {effectiveExportScope === 'accepted'
                 ? `已采纳批注 Word (${acceptedCount})`
                 : '原稿带批注 Word'}
-            </a>
+            </button>
           )}
         </div>
       </div>

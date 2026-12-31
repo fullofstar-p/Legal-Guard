@@ -43,6 +43,7 @@ from app.schemas import (
     RuleUpdate,
     XlsxImportCommitRequest,
 )
+from app.security import read_upload_bytes_limited, save_upload_file_limited
 from app.services.embedding_client import embed_single, embed_texts, load_embedding_config
 from app.services.parser import parse_document
 from app.services.retriever import extract_key_terms, hybrid_rank
@@ -730,7 +731,10 @@ async def import_rule_set_csv(
     if not db.get(RuleSet, rule_set_id):
         raise HTTPException(status_code=404, detail="规则集不存在")
 
-    raw_bytes = await file.read()
+    try:
+        raw_bytes = read_upload_bytes_limited(file)
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     text = ""
     for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
         try:
@@ -849,8 +853,10 @@ async def upload_kb_document(
         )
 
     dest = settings.data_path / "uploads" / f"kb_{uuid.uuid4()}{ext}"
-    with dest.open("wb") as fp:
-        shutil.copyfileobj(file.file, fp)
+    try:
+        save_upload_file_limited(file, dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
 
     parsed = parse_document(dest)
     if not parsed.blocks:
@@ -920,8 +926,10 @@ async def preview_xlsx_compliance_library(
 
     temp_id = str(uuid.uuid4())
     dest = settings.data_path / "uploads" / f"xlsx_import_{temp_id}.xlsx"
-    with dest.open("wb") as fp:
-        shutil.copyfileobj(file.file, fp)
+    try:
+        save_upload_file_limited(file, dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
 
     try:
         sheets = parse_xlsx_workbook(dest)

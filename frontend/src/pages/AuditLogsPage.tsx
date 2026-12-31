@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Lock, Search, ShieldAlert } from 'lucide-react';
-import { api } from '../api/client';
+import { Calendar, Download, Lock, Search, ShieldAlert, X } from 'lucide-react';
+import { api, downloadAuthedFile } from '../api/client';
 import { useFeedback } from '../components/FeedbackProvider';
 import { Pagination } from '../components/Pagination';
 import type { OutboundLogItem, SecurityAuditLogItem, UserInfo } from '../types';
@@ -30,6 +30,11 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
   const [logKeyword, setLogKeyword] = useState('');
   const [logsError, setLogsError] = useState('');
 
+  // Shared date range filter
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [exportingCsv, setExportingCsv] = useState(false);
+
   // Security logs
   const [secLogs, setSecLogs] = useState<SecurityAuditLogItem[]>([]);
   const [secPage, setSecPage] = useState(1);
@@ -46,6 +51,8 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
         page: logPage,
         page_size: logPageSize,
         keyword: logKeyword.trim() || undefined,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
       });
       setLogs(res.items);
       setLogTotal(res.total);
@@ -54,7 +61,7 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
     } catch (err) {
       setLogsError(err instanceof Error ? err.message : '加载出境审计日志失败');
     }
-  }, [canReadOutbound, logPage, logPageSize, logKeyword]);
+  }, [canReadOutbound, logPage, logPageSize, logKeyword, startDate, endDate]);
 
   const loadSecurityLogs = useCallback(async () => {
     if (!canReadSecurity) return;
@@ -63,6 +70,8 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
         page: secPage,
         page_size: secPageSize,
         keyword: secKeyword.trim() || undefined,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
       });
       setSecLogs(res.items);
       setSecTotal(res.total);
@@ -71,7 +80,31 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
     } catch (err) {
       notify('error', '加载安全审计日志失败', err instanceof Error ? err.message : undefined);
     }
-  }, [canReadSecurity, secPage, secPageSize, secKeyword, notify]);
+  }, [canReadSecurity, secPage, secPageSize, secKeyword, startDate, endDate, notify]);
+
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    try {
+      const sp = new URLSearchParams();
+      const kw = auditTab === 'outbound' ? logKeyword.trim() : secKeyword.trim();
+      if (kw) sp.set('keyword', kw);
+      if (startDate) sp.set('start_date', startDate);
+      if (endDate) sp.set('end_date', endDate);
+      const qs = sp.toString() ? `?${sp.toString()}` : '';
+      const path =
+        auditTab === 'outbound'
+          ? `/api/governance/outbound-logs/export-csv${qs}`
+          : `/api/governance/security-logs/export-csv${qs}`;
+      const fallback =
+        auditTab === 'outbound' ? '出境脱敏审计日志.csv' : '安全与权限审计日志.csv';
+      await downloadAuthedFile(path, fallback);
+      notify('success', '审计日志 CSV 已导出', '已按当前筛选条件与日期范围生成');
+    } catch (err) {
+      notify('error', '导出审计日志失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   useEffect(() => {
     if (auditTab === 'outbound' && canReadOutbound) loadLogs();
@@ -119,6 +152,48 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
             </div>
           )}
 
+          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs">
+            <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <input
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                setLogPage(1);
+                setSecPage(1);
+              }}
+              title="开始日期"
+              className="text-xs text-slate-700 focus:outline-none"
+            />
+            <span className="text-slate-400">至</span>
+            <input
+              type="date"
+              value={endDate}
+              onChange={(e) => {
+                setEndDate(e.target.value);
+                setLogPage(1);
+                setSecPage(1);
+              }}
+              title="结束日期"
+              className="text-xs text-slate-700 focus:outline-none"
+            />
+            {(startDate || endDate) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStartDate('');
+                  setEndDate('');
+                  setLogPage(1);
+                  setSecPage(1);
+                }}
+                title="清空日期筛选"
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             {auditTab === 'outbound' ? (
@@ -129,7 +204,7 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
                   setLogPage(1);
                 }}
                 placeholder="搜索模型名、阶段或脱敏内容..."
-                className="pl-8 pr-3 py-2 rounded-lg border border-slate-300 bg-white text-xs w-60 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="pl-8 pr-3 py-2 rounded-lg border border-slate-300 bg-white text-xs w-56 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             ) : (
               <input
@@ -139,10 +214,20 @@ export function AuditLogsPage({ currentUser }: AuditLogsPageProps) {
                   setSecPage(1);
                 }}
                 placeholder="搜索账号、动作或详情..."
-                className="pl-8 pr-3 py-2 rounded-lg border border-slate-300 bg-white text-xs w-60 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="pl-8 pr-3 py-2 rounded-lg border border-slate-300 bg-white text-xs w-56 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             )}
           </div>
+
+          <button
+            type="button"
+            disabled={exportingCsv}
+            onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-medium"
+          >
+            <Download className="w-3.5 h-3.5" />
+            导出 CSV
+          </button>
         </div>
       </div>
 
